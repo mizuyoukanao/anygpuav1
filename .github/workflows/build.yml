@@ -13,6 +13,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - name: Install Python dependencies
+        run: python -m pip install --upgrade pip numpy
       - name: Install build & shader tools
         run: |
           sudo apt-get update
@@ -23,8 +25,10 @@ jobs:
         run: bash tools/build_solo_core.sh
       - name: Check bash script syntax & Python imports
         run: |
-          bash -n tools/build_solo.sh tools/build_solo_core.sh tools/build_obs_solo.sh tools/build_ffmpeg_solo.sh tools/ffmpeg_solo.sh tools/solo_linux_test.sh
-          python3 -I -B -c "import sys; sys.path.insert(0,'tools'); import solo_common, check_solo_edges, check_solo, pattern, solo_memory, pace_solo, solo_trace, solo_linux_test"
+          for s in tools/*.sh; do
+            bash -n "$s"
+          done
+          python -B -c "import sys; sys.path.insert(0,'tools'); import solo_common, check_solo_edges, check_solo, pattern, solo_memory, pace_solo, solo_trace, solo_linux_test"
 
   build-windows:
     runs-on: windows-2022

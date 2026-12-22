@@ -1,5 +1,7 @@
 # AnyGPU AV1 (Solo GPU AV1)
 
+**日本語** | [English](README.en.md)
+
 > **Pure Vulkan Compute Standalone AV1 Encoder** — No NVENC, AMF, QSV, Vulkan Video, CUDA, or CPU codec required.  
 > Generates spec-compliant AV1 bitstreams entirely on any Vulkan 1.1+ GPU (NVIDIA, AMD, iGPU, Linux/Windows), with native **OBS Studio**, **FFmpeg**, and **AviUtl2** plugin integrations.
 
@@ -204,7 +206,7 @@ bash tools/build_solo_core.sh
 bash tools/build_obs_solo.sh
 ```
 
-OBS Studio・FFmpeg・AviUtl2 の詳しい導入方法・オプションは [docs/integrations.md](docs/integrations.md) を参照してください。
+ビルド済みの Windows バイナリ（CLI および OBS / FFmpeg / AviUtl2 プラグイン集）と Linux テストキットは [GitHub Releases](https://github.com/mizuyoukanao/anygpuav1/releases) からダウンロードできます。OBS Studio・FFmpeg・AviUtl2 の詳しい導入方法・オプションは [docs/integrations.md](docs/integrations.md) を参照してください。
 
 ---
 
