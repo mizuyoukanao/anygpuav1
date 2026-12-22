@@ -1,0 +1,257 @@
+#version 450
+// Micro-benchmark of candidate Solo kernels. KERNEL and VARIANT are macros.
+// KERNEL  1 = four 8x8 Walsh-Hadamard SATDs of a 16x16 residual
+//         2 = exact integer-matrix 16x16 forward DCT (two passes)
+//         3 = Jev-style 8 -> 12 -> 1 integer MLP, 64 blocks per group
+//         4 = six-tap horizontal interpolation, 16x21 pixels
+//         5 = 16x16 sum of squared differences
+// VARIANT 0 = Vulkan 1.1 scalar, 1 = packed integer dot product,
+//         2 = VK_KHR_cooperative_matrix (tile shape from specialization)
+// Every variant of a kernel must produce the same results.
+#extension GL_EXT_control_flow_attributes : require
+#if VARIANT==1
+#extension GL_GOOGLE_include_directive : require
+#include "solo_dot.glsl"
+#endif
+#if VARIANT==2
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
+layout(local_size_x=64,local_size_x_id=3) in;
+layout(constant_id=0) const uint COOP_M=16;
+layout(constant_id=1) const uint COOP_N=16;
+layout(constant_id=2) const uint COOP_K=16;
+layout(set=0,binding=0,std430) readonly buffer In { uint px[]; };
+layout(set=0,binding=1,std430) buffer Out { uint result[]; };
+uint lane=gl_LocalInvocationIndex,group=gl_WorkGroupID.x;
+const uint WORDS=1u<<20,G=gl_WorkGroupSize.x;
+uint word(uint i){return px[i&(WORDS-1)];}
+uint byteAt(uint i){return (word(i>>2)>>(8*(i&3)))&255u;}
+int residual(uint i){return int(byteAt(group*256+i))-int(byteAt(group*256+311108+i));}
+
+#if KERNEL==1 || KERNEL==2
+// HEVC-style 16-point DCT-II basis: exact products, no inner rounding.
+const int basis[17]=int[](64,90,89,87,83,80,75,70,64,57,50,43,36,25,18,9,0);
+int dct16(uint k,uint n){
+    uint t=((2*n+1)*k)&63;
+    if(t>32)t=64-t;
+    return k==0?64:t<=16?basis[t]:-basis[32-t];
+}
+int hadamard(uint r,uint c){return ((r^c)&8)!=0?0:1-2*int(bitCount(r&c&7)&1);}
+int entry(uint r,uint c){return KERNEL==1?hadamard(r,c):dct16(r,c);}
+shared uint total;
+#if VARIANT==2
+shared float16_t x[256],xHigh[256],basisF[256];
+shared float y[256],yHigh[256];
+// C = B X (transpose=false) or B X^T, M rows and N columns per tile; the host
+// only accepts K values that divide 16. Element-wise work happens outside: the
+// elements visible to one invocation are implementation-defined and some
+// drivers show the same element to several invocations.
+#define TILE(T,R,C,U) coopmat<T,gl_ScopeSubgroup,R,C,U>
+#define PRODUCT(NAME,SRC,DST) \
+void NAME(bool transpose){ \
+    uint tile=0; \
+    for(uint r=0;r<16;r+=COOP_M)for(uint c=0;c<16;c+=COOP_N,tile++){ \
+        if(tile%gl_NumSubgroups!=gl_SubgroupID)continue; \
+        TILE(float,COOP_M,COOP_N,gl_MatrixUseAccumulator) sum=TILE(float,COOP_M,COOP_N,gl_MatrixUseAccumulator)(0.0); \
+        for(uint k=0;k<16;k+=COOP_K){ \
+            TILE(float16_t,COOP_M,COOP_K,gl_MatrixUseA) lhs; \
+            TILE(float16_t,COOP_K,COOP_N,gl_MatrixUseB) rhs; \
+            coopMatLoad(lhs,basisF,16*r+k,16,gl_CooperativeMatrixLayoutRowMajor); \
+            if(transpose)coopMatLoad(rhs,SRC,16*c+k,16,gl_CooperativeMatrixLayoutColumnMajor); \
+            else coopMatLoad(rhs,SRC,16*k+c,16,gl_CooperativeMatrixLayoutRowMajor); \
+            sum=coopMatMulAdd(lhs,rhs,sum); \
+        } \
+        coopMatStore(sum,DST,16*r+c,16,gl_CooperativeMatrixLayoutRowMajor); \
+    } \
+}
+PRODUCT(product,x,y)
+#if KERNEL==2
+PRODUCT(productHigh,xHigh,yHigh)
+#endif
+#else
+shared int x[256];
+void line(uint at,uint stride,uint shift){
+    int v[16];
+    [[unroll]] for(uint i=0;i<16;i++)v[i]=x[at+i*stride];
+#if KERNEL==1
+    [[unroll]] for(uint s=1;s<8;s*=2)[[unroll]] for(uint i=0;i<16;i++)if((i&s)==0){
+        int a=v[i],b=v[i+s];v[i]=a+b;v[i+s]=a-b;
+    }
+    [[unroll]] for(uint i=0;i<16;i++)x[at+i*stride]=v[i];
+#else
+    // Partial butterfly: identical integers to the full matrix product.
+    int e[8],o[8],ee[4],eo[4];
+    [[unroll]] for(uint i=0;i<8;i++){e[i]=v[i]+v[15-i];o[i]=v[i]-v[15-i];}
+    [[unroll]] for(uint i=0;i<4;i++){ee[i]=e[i]+e[7-i];eo[i]=e[i]-e[7-i];}
+    int c[16];
+    c[0]=64*(ee[0]+ee[1]+ee[2]+ee[3]);c[8]=64*(ee[0]-ee[1]-ee[2]+ee[3]);
+    c[4]=83*(ee[0]-ee[3])+36*(ee[1]-ee[2]);c[12]=36*(ee[0]-ee[3])-83*(ee[1]-ee[2]);
+    c[2]=89*eo[0]+75*eo[1]+50*eo[2]+18*eo[3];c[6]=75*eo[0]-18*eo[1]-89*eo[2]-50*eo[3];
+    c[10]=50*eo[0]-89*eo[1]+18*eo[2]+75*eo[3];c[14]=18*eo[0]-50*eo[1]+75*eo[2]-89*eo[3];
+    c[1]=90*o[0]+87*o[1]+80*o[2]+70*o[3]+57*o[4]+43*o[5]+25*o[6]+9*o[7];
+    c[3]=87*o[0]+57*o[1]+9*o[2]-43*o[3]-80*o[4]-90*o[5]-70*o[6]-25*o[7];
+    c[5]=80*o[0]+9*o[1]-70*o[2]-87*o[3]-25*o[4]+57*o[5]+90*o[6]+43*o[7];
+    c[7]=70*o[0]-43*o[1]-87*o[2]+9*o[3]+90*o[4]+25*o[5]-80*o[6]-57*o[7];
+    c[9]=57*o[0]-80*o[1]-25*o[2]+90*o[3]-9*o[4]-87*o[5]+43*o[6]+70*o[7];
+    c[11]=43*o[0]-90*o[1]+57*o[2]+25*o[3]-87*o[4]+70*o[5]+9*o[6]-80*o[7];
+    c[13]=25*o[0]-70*o[1]+90*o[2]-80*o[3]+43*o[4]+9*o[5]-57*o[6]+87*o[7];
+    c[15]=9*o[0]-25*o[1]+43*o[2]-57*o[3]+70*o[4]-80*o[5]+87*o[6]-90*o[7];
+    [[unroll]] for(uint i=0;i<16;i++)x[at+i*stride]=(c[i]+(1<<(shift-1)))>>shift;
+#endif
+}
+#endif
+void main(){
+    if(lane==0)total=0;
+#if VARIANT==2
+    for(uint i=lane;i<256;i+=G){x[i]=float16_t(residual(i));basisF[i]=float16_t(entry(i/16,i%16));}
+    barrier();
+    product(false);
+    barrier();
+    uint part=0;
+#if KERNEL==1
+    for(uint i=lane;i<256;i+=G)x[i]=float16_t(y[i]);
+    barrier();
+    product(true);
+    barrier();
+    for(uint i=lane;i<256;i+=G)part+=uint(abs(int(y[i])));
+#else
+    // First-pass values reach 46000, but fp16 integers are exact only to 2048:
+    // split them into value = 64 * high + low and transform both halves.
+    for(uint i=lane;i<256;i+=G){
+        int v=(int(y[i])+4)>>3;
+        x[i]=float16_t(v&63);xHigh[i]=float16_t(v>>6);
+    }
+    barrier();
+    product(true);productHigh(true);
+    barrier();
+    for(uint i=lane;i<256;i+=G)part+=uint(abs((64*int(yHigh[i])+int(y[i])+512)>>10));
+#endif
+    atomicAdd(total,part);
+#else
+    for(uint i=lane;i<256;i+=G)x[i]=residual(i);
+    barrier();
+    if(lane<16)line(lane,16,3);
+    barrier();
+    if(lane<16)line(16*lane,1,10);
+    barrier();
+    uint part=0;
+    for(uint i=lane;i<256;i+=G)part+=uint(abs(x[i]));
+    atomicAdd(total,part);
+#endif
+    barrier();
+    if(lane==0)result[group]=total;
+}
+#endif
+
+#if KERNEL==3
+// Same magnitudes as the production network: weights |w| < 2048 are exact in
+// fp16, inputs are bytes and every partial sum stays below 2^24.
+int weight(uint h,uint i){return int((h*7919+i*104729+3571)%1601)-800;}
+int bias(uint h){return int((h*48271)%60001)-30000;}
+int head(uint h){return int((h*9973+77)%701)-350;}
+#if VARIANT==2
+shared float16_t w[16*16],f[64*16];
+shared float hidden[64*16];
+#endif
+void main(){
+#if VARIANT==2
+    // One group scores 64 blocks: hidden = f * w^T, tiled to the driver shape.
+    for(uint i=lane;i<256;i+=G)w[i]=float16_t(i/16<12 && i%16<8?weight(i/16,i%16):0);
+    for(uint i=lane;i<1024;i+=G)f[i]=float16_t(i%16<8?byteAt(group*512+(i/16)*8+i%16):0);
+    barrier();
+    uint tile=0;
+    for(uint r=0;r<64;r+=COOP_M)for(uint c=0;c<16;c+=COOP_N,tile++){
+        if(tile%gl_NumSubgroups!=gl_SubgroupID)continue;
+        coopmat<float,gl_ScopeSubgroup,COOP_M,COOP_N,gl_MatrixUseAccumulator> sum=coopmat<float,gl_ScopeSubgroup,COOP_M,COOP_N,gl_MatrixUseAccumulator>(0.0);
+        for(uint k=0;k<16;k+=COOP_K){
+            coopmat<float16_t,gl_ScopeSubgroup,COOP_M,COOP_K,gl_MatrixUseA> lhs;
+            coopmat<float16_t,gl_ScopeSubgroup,COOP_K,COOP_N,gl_MatrixUseB> rhs;
+            coopMatLoad(lhs,f,16*r+k,16,gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(rhs,w,16*c+k,16,gl_CooperativeMatrixLayoutColumnMajor);
+            sum=coopMatMulAdd(lhs,rhs,sum);
+        }
+        coopMatStore(sum,hidden,16*r+c,16,gl_CooperativeMatrixLayoutRowMajor);
+    }
+    barrier();
+    for(uint b=lane;b<64;b+=G){
+        int score=0;
+        [[unroll]] for(uint h=0;h<12;h++)score+=head(h)*max(0,(int(hidden[16*b+h])+bias(h))>>8);
+        result[64*group+b]=uint(score);
+    }
+#else
+    for(uint b=lane;b<64;b+=G){
+        uint lo=word(group*128+2*b),hi=word(group*128+2*b+1);
+        int score=0;
+        [[unroll]] for(uint h=0;h<12;h++){
+            int sum=bias(h);
+            [[unroll]] for(uint i=0;i<4;i++)
+                sum+=weight(h,i)*int((lo>>(8*i))&255)+weight(h,i+4)*int((hi>>(8*i))&255);
+            score+=head(h)*max(0,sum>>8);
+        }
+        result[64*group+b]=uint(score);
+    }
+#endif
+}
+#endif
+
+#if KERNEL==4
+// Halved EIGHTTAP_REGULAR phases, packed as signed bytes (taps 0..3, 4..5).
+const uint lowTaps[8]=uint[](0x00400000u,0x093dfb01u,0x1337f901u,0x1d2ff801u,0x2626f901u,0x2f1dfa01u,0x3713fb01u,0x3d09fe00u);
+const uint highTaps[8]=uint[](0u,0x00feu,0x01fbu,0x01fau,0x01f9u,0x01f8u,0x01f9u,0x01fbu);
+shared uint halo[21*6];
+shared int lines[336];
+uint funnel(uint at,uint s){return s==0?halo[at]:(halo[at]>>s)|(halo[at+1]<<(32-s));}
+void main(){
+    uint phase=1+group%7,left=(group/7)&3;
+    for(uint i=lane;i<126;i+=G)halo[i]=word(group*126+i);
+    barrier();
+    uint lo=lowTaps[phase],hi=highTaps[phase];
+    for(uint i=lane;i<336;i+=G){
+        uint at=left+(i&15),row=(i>>4)*6;
+#if VARIANT==1
+        uint k=row+at/4,s=8*(at&3);
+        // Bias the pixels to signed: the taps sum to 64, so add 64*128 back.
+        uint a=funnel(k,s)^0x80808080u,b=((s<=16?halo[k+1]>>s:(halo[k+1]>>s)|(halo[k+2]<<(32-s)))&0xffffu)^0x8080u;
+        int sum=dot4(int(a),int(lo))+dot4(int(b),int(hi))+8192;
+#else
+        int sum=0;
+        [[unroll]] for(uint t=0;t<6;t++){
+            uint j=at+t;
+            int pixel=int((halo[row+j/4]>>(8*(j&3)))&255);
+            sum+=pixel*bitfieldExtract(int(t<4?lo:hi),int(8*(t&3)),8);
+        }
+#endif
+        lines[i]=(sum+2)>>2;
+    }
+    barrier();
+    uint sum=0;
+    for(uint i=lane;i<336;i+=G)sum+=uint(lines[i]*int(i+1));
+    atomicAdd(result[group],sum);
+}
+#endif
+
+#if KERNEL==5
+shared uint total;
+void main(){
+    if(lane==0)total=0;
+    barrier();
+    uint sum=0;
+    for(uint i=lane;i<64;i+=G){
+        uint a=word(group*64+i),b=word(group*64+77777+i);
+#if VARIANT==1
+        sum+=dot4(a,a)+dot4(b,b)-2*dot4(a,b);
+#else
+        [[unroll]] for(uint k=0;k<4;k++){
+            int d=int((a>>(8*k))&255)-int((b>>(8*k))&255);
+            sum+=uint(d*d);
+        }
+#endif
+    }
+    atomicAdd(total,sum);
+    barrier();
+    if(lane==0)result[group]=total;
+}
+#endif

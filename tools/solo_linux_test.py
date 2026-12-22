@@ -9,7 +9,7 @@ import sys
 
 from solo_common import save
 
-FLAGS = (423, 1447, 98215, 491431, 2588583, 35094439, 303529895, 840400807, 1914142631)
+FLAGS = (423, 1447, 98215, 491431, 2588583, 35094439, 303529895, 840400807, 1914142631, 4061626279)
 
 
 def environment(out):
@@ -132,7 +132,7 @@ def main():
             raise RuntimeError('FFmpeg requires both libdav1d and libaom-av1')
         if not args.skip_validation and not env['validation']:
             raise RuntimeError('Install vulkaninfo and Vulkan validation layers or use --skip-validation')
-        for flags, rate in [(f,0) for f in FLAGS]+[(491431,8000),(2588583,8000),(35094439,8000),(303529895,8000),(840400807,8000),(1914142631,8000)]:
+        for flags, rate in [(f,0) for f in FLAGS]+[(491431,8000),(2588583,8000),(35094439,8000),(303529895,8000),(840400807,8000),(1914142631,8000),(4061626279,8000)]:
             dest = out/f'edges-{flags}-{rate}'
             run(out, sys.executable, 'tools/check_solo_edges.py', '--devices', args.device,
                 '--flags', flags, '--kbps', rate, '--out', dest,

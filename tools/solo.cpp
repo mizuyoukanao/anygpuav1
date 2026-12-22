@@ -1,6 +1,7 @@
 // Vulkan-only AV1 test encoder. The host moves YUV, submits the same
 // compute graph for each frame and wraps the returned OBUs in IVF.
 #include <vulkan/vulkan.h>
+#include "../src/solo_accel.h"
 #include <cstdlib>
 #include <stdexcept>
 #ifdef _WIN32
@@ -23,6 +24,11 @@ double cpuMs(){
     return ts.tv_sec*1000.0+ts.tv_nsec/1e6;
 }
 #endif
+#include <condition_variable>
+#include <exception>
+#include <functional>
+#include <mutex>
+#include <thread>
 #include <string>
 #include <vector>
 #include <cstdio>
@@ -84,16 +90,28 @@ std::vector<U> readWords(const fs::path& path){
 }
 struct Solo{
     VkInstance instance{};VkPhysicalDevice gpu{};VkDevice dev{};VkQueue queue{};
-    VkBuffer buf[3]{};VkDeviceMemory mem[3]{};
+    // 0 transport, 1 scratch, 2 input; 3 and 4 repeat 0 and 2 for a second
+    // frame in flight.
+    VkBuffer buf[5]{};VkDeviceMemory mem[5]{};
+    // A frame may be submitted while its predecessor is still running. Only
+    // the GPU sees shared state, and barriers order it across submissions.
+    struct Slot{
+        VkBuffer transport{},source{};U *host=nullptr;VkCommandPool pool{};VkCommandBuffer cmd{};
+        VkFence fence{};VkDescriptorSet set{};U frame=0,count=0,jobs=0,queueLimit=0;bool detail=false;
+    } slots[2];
+    U depth=1;
     // Optional input upload buffer (write-combined system memory or
     // host-visible VRAM); output readback stays in HOST_CACHED buf[0].
     VkBuffer bufIn{};VkDeviceMemory memIn{};U *inHost=nullptr;bool inBound=false;
     const char *inputMode="cached";
-    U rangeCoop=0,subgroupSize=0;VkCommandPool pool{};VkCommandBuffer cmd{};
-    VkDescriptorPool dp{};VkDescriptorSetLayout dl{};VkDescriptorSet ds{};
-    VkPipelineLayout pl{};VkPipeline pipes[22]{};VkShaderModule module{};VkFence fence{};
+    SoloAccel accel;bool useDot=false;
+    U rangeCoop=0,subgroupSize=0;
+    VkDescriptorPool dp{};VkDescriptorSetLayout dl{};
+    VkPipelineLayout pl{};VkPipeline pipes[22]{};VkShaderModule module{};
     VkQueryPool queries{};
-    double tickMs=0,stageMs[10]{},filterMs[3]{};
+    double tickMs=0,stageMs[10]{},filterMs[3]{},partMs[5]{};
+    // SOLO_PROFILE=2 also isolates the passes inside "dct" with barriers.
+    bool detail=false;
     uint64_t mask=0;
     U lanes=1,flags=0,kbps=0,txRatio=6;
     bool directInput=false;
@@ -108,15 +126,16 @@ struct Solo{
             vkDeviceWaitIdle(dev);
             vkDestroyQueryPool(dev,queries,nullptr);
             if(host)vkUnmapMemory(dev,mem[0]);
+            if(slots[1].host)vkUnmapMemory(dev,mem[3]);
             if(inHost)vkUnmapMemory(dev,memIn);
             vkDestroyBuffer(dev,bufIn,nullptr);vkFreeMemory(dev,memIn,nullptr);
-            vkDestroyCommandPool(dev,pool,nullptr);vkDestroyFence(dev,fence,nullptr);
+            for(auto& s:slots){vkDestroyCommandPool(dev,s.pool,nullptr);vkDestroyFence(dev,s.fence,nullptr);}
             for(auto pipe:pipes)vkDestroyPipeline(dev,pipe,nullptr);
             vkDestroyPipelineCache(dev,cache,nullptr);
             vkDestroyShaderModule(dev,module,nullptr);
             vkDestroyPipelineLayout(dev,pl,nullptr);vkDestroyDescriptorPool(dev,dp,nullptr);
             vkDestroyDescriptorSetLayout(dev,dl,nullptr);
-            for(int i=0;i<3;i++){vkDestroyBuffer(dev,buf[i],nullptr);vkFreeMemory(dev,mem[i],nullptr);}
+            for(int i=0;i<5;i++){vkDestroyBuffer(dev,buf[i],nullptr);vkFreeMemory(dev,mem[i],nullptr);}
             vkDestroyDevice(dev,nullptr);
         }
         if(instance)vkDestroyInstance(instance,nullptr);
@@ -136,7 +155,7 @@ struct Solo{
     void openCache(const VkPhysicalDeviceProperties& props,const std::vector<U>& shader){
         char name[160];
         std::snprintf(name,sizeof name,"solo-%04x-%04x-%016llx-%u.cache",props.vendorID,props.deviceID,
-                      static_cast<unsigned long long>(fingerprint(shader.data(),shader.size()*4)),flags&512);
+                      static_cast<unsigned long long>(fingerprint(shader.data(),shader.size()*4)),flags);
         cachePath=(assetDir/name).string();
         std::ifstream f(cachePath,std::ios::binary|std::ios::ate);
         auto size=f.tellg();
@@ -172,7 +191,7 @@ struct Solo{
         f.write(reinterpret_cast<const char*>(&hash),8).write(data.data(),size);
     }
     void start(U index){
-        VkApplicationInfo app{};app.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO;app.apiVersion=VK_API_VERSION_1_1;
+        VkApplicationInfo app{};app.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO;app.apiVersion=SoloAccel::apiVersion();
         VkInstanceCreateInfo ci{};ci.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;ci.pApplicationInfo=&app;
         check(vkCreateInstance(&ci,nullptr,&instance));
         U count=0;check(vkEnumeratePhysicalDevices(instance,&count,nullptr));need(index<count,"adapter");
@@ -195,14 +214,20 @@ struct Solo{
         }
         need(family<count,"compute queue");
         std::fprintf(stderr,"queue_family=%u queue_type=%s\n",family,(list[family].queueFlags&VK_QUEUE_GRAPHICS_BIT)?"graphics":"compute");
-        if(const char *arg=std::getenv("SOLO_FLAGS"))flags=std::stoul(arg);
+        if(const char *arg=std::getenv("SOLO_FLAGS")){
+            // Bit 31 is a feature flag: parse unsigned and reject overflow.
+            const unsigned long long value=std::stoull(arg);
+            need(value<=UINT32_MAX,"SOLO_FLAGS is a 32-bit mask");
+            flags=U(value);
+        }
         if(const char *arg=std::getenv("SOLO_KBPS"))kbps=std::stoul(arg);
         need(!(flags&65536) || (flags&2048),"GOLDEN requires filtered reference output");
-        need(flags<(1u<<31) && (!(flags&(1u<<28)) || (flags&1024)) && (!(flags&8388608) || (flags&65536)), "compound requires GOLDEN");
+        need((!(flags&(1u<<28)) || (flags&1024)) && (!(flags&8388608) || (flags&65536)), "compound requires GOLDEN");
         need(!(flags>>25) || ((flags&(1u<<25)) && (flags&491431)==491431 && !(flags&4194304)), "v2 requires Phase 5 base");
         need(!(flags&(1u<<28)) || (flags&(1u<<25)), "balanced tiles require Jev v2");
         need(!(flags&(1u<<29)) || (flags&(1u<<25)), "Phase 8B requires Jev v2");
         need(!(flags&(1u<<30)) || (flags&(1u<<29)), "Phase 9 requires Phase 8B");
+        need(!(flags&(1u<<31)) || flags==4061626279u, "Phase 10 requires the exact Phase 9 base");
         need(!(flags&(1u<<27)) || !(flags&16777216), "choose one TX set");
         if((flags&16777216) && !(flags>>25)){
             if(const char *arg=std::getenv("SOLO_TX_RATIO"))txRatio=std::stoul(arg);
@@ -238,48 +263,75 @@ struct Solo{
         VkDeviceQueueCreateInfo qi{};qi.sType=VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
         qi.queueFamilyIndex=family;qi.queueCount=1;qi.pQueuePriorities=&priority;
         VkDeviceCreateInfo di{};di.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;di.queueCreateInfoCount=1;di.pQueueCreateInfos=&qi;
+        // Optional speedups. The Vulkan 1.1 shader is the bit-exact fallback.
+        accel.probe(instance,gpu,props.apiVersion);
+        const int wantDot=SoloAccel::choice("SOLO_DP4A"),wantMatrix=SoloAccel::choice("SOLO_COOPMAT");
+        useDot=(flags&1024) && accel.useDot(wantDot);
+        if(wantDot==1 && !useDot)std::fprintf(stderr,"SOLO_DP4A=1 unavailable, using the scalar shader\n");
+        if(wantMatrix==1)std::fprintf(stderr,"SOLO_COOPMAT=1 ignored: no cooperative-matrix kernel beat the scalar shader\n");
+        VkPhysicalDeviceVulkan13Features f13{};f13.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+        // SPIR-V 1.6 declares workgroup sizes with LocalSizeId, which needs maintenance4.
+        f13.shaderIntegerDotProduct=useDot;f13.maintenance4=useDot;
+        if(accel.vulkan13)di.pNext=&f13;
         check(vkCreateDevice(gpu,&di,nullptr,&dev));vkGetDeviceQueue(dev,family,0,&queue);
         const U scratchMiB=(flags&65536)?131u:(flags&1024)?128u:96u;
         need(props.limits.maxStorageBufferRange>=(scratchMiB<<20),"insufficient device buffer range");
-        if(std::getenv("SOLO_PROFILE")){
+        if(const char *arg=std::getenv("SOLO_PROFILE")){
+            detail=!std::strcmp(arg,"2");
             U valid=list[family].timestampValidBits;
             need(valid>0,"timestamps unsupported");
             mask=~uint64_t(0)>>(64-valid);
             tickMs=props.limits.timestampPeriod*1e-6;
             VkQueryPoolCreateInfo pool{};pool.sType=VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
-            pool.queryType=VK_QUERY_TYPE_TIMESTAMP;pool.queryCount=14;
+            pool.queryType=VK_QUERY_TYPE_TIMESTAMP;pool.queryCount=20;
             check(vkCreateQueryPool(dev,&pool,nullptr,&queries));
         }
         VkDescriptorSetLayoutBinding binding[3]{};
         VkDescriptorBufferInfo infos[3]{};
         VkPhysicalDeviceMemoryProperties memory;vkGetPhysicalDeviceMemoryProperties(gpu,&memory);
-        for(U i=0;i<3;i++){
+        std::string mode=std::getenv("SOLO_INPUT_MODE")?std::getenv("SOLO_INPUT_MODE"):"auto";
+        need(mode=="auto" || mode=="cached" || mode=="wc" || mode=="rebar","SOLO_INPUT_MODE must be auto, cached, wc or rebar");
+        // Measured: fread into HOST_CACHED memory plus a GPU copy beat both
+        // write-combined staging and host-visible VRAM on discrete and UMA.
+        if(mode=="auto")mode="cached";
+        // Two frames in flight hide file reads and submission gaps. Profiling
+        // keeps one so that stage times stay separate.
+        if((flags&1024) && mode=="cached" && !queries)depth=2;
+        if(const char* arg=std::getenv("SOLO_INFLIGHT")){
+            need(!std::strcmp(arg,"1") || !std::strcmp(arg,"2"),"SOLO_INFLIGHT must be 1 or 2");
+            if(arg[0]=='1')depth=1;
+        }
+        for(U n=0;n<(depth==2?5u:3u);n++){
+            const U i=n<3?n:n==3?0:2;
             VkBufferCreateInfo bi{};bi.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
             bi.size=(i==0?11u:i==1?scratchMiB:4u)<<20;
             bi.usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|(i==0?VK_BUFFER_USAGE_TRANSFER_SRC_BIT:
                 i==1?VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT:VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-            check(vkCreateBuffer(dev,&bi,nullptr,&buf[i]));
-            VkMemoryRequirements req;vkGetBufferMemoryRequirements(dev,buf[i],&req);
+            check(vkCreateBuffer(dev,&bi,nullptr,&buf[n]));
+            VkMemoryRequirements req;vkGetBufferMemoryRequirements(dev,buf[n],&req);
             VkMemoryAllocateInfo ai{};ai.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;ai.allocationSize=req.size;
-            U flags=i?VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT:VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            U required=i?VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT:VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
             U k=0;while(k<memory.memoryTypeCount && (!(req.memoryTypeBits&(1u<<k)) ||
-                (memory.memoryTypes[k].propertyFlags&flags)!=flags))k++;
+                (memory.memoryTypes[k].propertyFlags&required)!=required))k++;
             need(k<memory.memoryTypeCount,"memory type");
             if(i==0 && !std::getenv("SOLO_UNCACHED")){
-                U wanted=flags|VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+                U wanted=required|VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
                 for(U j=0;j<memory.memoryTypeCount;j++)
                     if((req.memoryTypeBits&(1u<<j)) && (memory.memoryTypes[j].propertyFlags&wanted)==wanted){k=j;break;}
             }
             ai.memoryTypeIndex=k;
-            check(vkAllocateMemory(dev,&ai,nullptr,&mem[i]));check(vkBindBufferMemory(dev,buf[i],mem[i],0));
+            check(vkAllocateMemory(dev,&ai,nullptr,&mem[n]));check(vkBindBufferMemory(dev,buf[n],mem[n],0));
+            if(n>2)continue;
             infos[i]={buf[i],0,bi.size};binding[i]={i,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
         }
-        check(vkMapMemory(dev,mem[0],0,VK_WHOLE_SIZE,0,reinterpret_cast<void**>(&host)));
+        for(U k=0;k<depth;k++){
+            check(vkMapMemory(dev,mem[3*k],0,VK_WHOLE_SIZE,0,reinterpret_cast<void**>(&slots[k].host)));
+            slots[k].transport=buf[3*k];slots[k].source=buf[2+2*k];
+        }
+        host=slots[0].host;
         // On UMA the coherent transport buffer is already readable by
         // compute. Binding 2 aliases only the immutable tables/input range.
         const bool uma=props.deviceType==VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
-        std::string mode=std::getenv("SOLO_INPUT_MODE")?std::getenv("SOLO_INPUT_MODE"):"auto";
-        need(mode=="auto" || mode=="cached" || mode=="wc" || mode=="rebar","SOLO_INPUT_MODE must be auto, cached, wc or rebar");
         auto findType=[&](U bits,U required,U avoid)->U{
             for(U j=0;j<memory.memoryTypeCount;j++){
                 U f=memory.memoryTypes[j].propertyFlags;
@@ -287,9 +339,6 @@ struct Solo{
             }
             return ~0u;
         };
-        // Measured: fread into HOST_CACHED memory plus a GPU copy beat both
-        // write-combined staging and host-visible VRAM on discrete and UMA.
-        if(mode=="auto")mode="cached";
         directInput=(flags&1024) && uma && mode=="cached" && !std::getenv("SOLO_STAGE_INPUT");
         if(mode!="cached"){
             VkBufferCreateInfo bi{};bi.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;bi.size=4u<<20;
@@ -328,25 +377,34 @@ struct Solo{
         std::fprintf(stderr,"input_mode=%s\n",inputMode);
         assetDir=assetRoot(flags&1024)/"build";
         auto tbl=readWords(assetDir/((flags&1024)?"av1_tables_v2.bin":"av1_tables.bin"));need(tbl.size()<SRC,"table overflow");
-        std::copy(tbl.begin(),tbl.end(),host);
+        for(U k=0;k<depth;k++)std::copy(tbl.begin(),tbl.end(),slots[k].host);
         if(inHost)std::copy(tbl.begin(),tbl.end(),inHost);
         VkDescriptorSetLayoutCreateInfo li{};li.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
         li.bindingCount=3;li.pBindings=binding;check(vkCreateDescriptorSetLayout(dev,&li,nullptr,&dl));
-        VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,3};
+        VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,3*depth};
         VkDescriptorPoolCreateInfo pi{};pi.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-        pi.maxSets=1;pi.poolSizeCount=1;pi.pPoolSizes=&ps;check(vkCreateDescriptorPool(dev,&pi,nullptr,&dp));
+        pi.maxSets=depth;pi.poolSizeCount=1;pi.pPoolSizes=&ps;check(vkCreateDescriptorPool(dev,&pi,nullptr,&dp));
         VkDescriptorSetAllocateInfo dai{};dai.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
         dai.descriptorPool=dp;dai.descriptorSetCount=1;dai.pSetLayouts=&dl;
-        check(vkAllocateDescriptorSets(dev,&dai,&ds));
         VkWriteDescriptorSet wr{};wr.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        wr.dstSet=ds;wr.descriptorCount=3;wr.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;wr.pBufferInfo=infos;
-        if(directInput)infos[2]={buf[0],0,4u<<20};
-        vkUpdateDescriptorSets(dev,1,&wr,0,nullptr);
+        wr.descriptorCount=3;wr.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;wr.pBufferInfo=infos;
+        for(U k=0;k<depth;k++){
+            check(vkAllocateDescriptorSets(dev,&dai,&slots[k].set));
+            infos[0].buffer=slots[k].transport;
+            if(!inBound)infos[2]={directInput?slots[k].transport:slots[k].source,0,4u<<20};
+            wr.dstSet=slots[k].set;
+            vkUpdateDescriptorSets(dev,1,&wr,0,nullptr);
+        }
         VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT,0,52};
         VkPipelineLayoutCreateInfo lo{};lo.sType=VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
         lo.setLayoutCount=1;lo.pSetLayouts=&dl;lo.pushConstantRangeCount=1;lo.pPushConstantRanges=&range;
         check(vkCreatePipelineLayout(dev,&lo,nullptr,&pl));
-        auto shader=readWords(assetDir/((flags&1024)?"solo_v2.spv":"solo.spv"));
+        if(useDot && !std::filesystem::is_regular_file(assetDir/"solo_v2_dp4a.spv")){
+            need(wantDot<1,"solo_v2_dp4a.spv is missing");
+            useDot=false;
+        }
+        std::fprintf(stderr,"dp4a=%d coopmat=0 matrix_shape=%ux%ux%u\n",int(useDot),accel.matrix[0],accel.matrix[1],accel.matrix[2]);
+        auto shader=readWords(assetDir/(useDot?"solo_v2_dp4a.spv":(flags&1024)?"solo_v2.spv":"solo.spv"));
         openCache(props,shader);
         VkShaderModuleCreateInfo mi{};mi.sType=VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;mi.codeSize=shader.size()*4;mi.pCode=shader.data();
         check(vkCreateShaderModule(dev,&mi,nullptr,&module));
@@ -355,7 +413,7 @@ struct Solo{
         cp.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT;cp.stage.module=module;cp.stage.pName="main";
         // Specialize per stage so that the entropy coder's register pressure
         // does not constrain transform and motion workgroups on small GPUs.
-        VkSpecializationMapEntry fields[]={{0,0,sizeof(U)},{1,sizeof(U),sizeof(U)},{2,2*sizeof(U),sizeof(U)},{3,3*sizeof(U),sizeof(U)},{4,4*sizeof(U),sizeof(U)},{5,5*sizeof(U),sizeof(U)},{6,6*sizeof(U),sizeof(U)},{7,7*sizeof(U),sizeof(U)},{8,8*sizeof(U),sizeof(U)}};
+        VkSpecializationMapEntry fields[]={{0,0,sizeof(U)},{1,sizeof(U),sizeof(U)},{2,2*sizeof(U),sizeof(U)},{3,3*sizeof(U),sizeof(U)},{4,4*sizeof(U),sizeof(U)},{5,5*sizeof(U),sizeof(U)},{6,6*sizeof(U),sizeof(U)},{7,7*sizeof(U),sizeof(U)},{8,8*sizeof(U),sizeof(U)},{9,9*sizeof(U),sizeof(U)}};
         // Generator appends the packed bank size for LDS specialization.
         U bankWords=(flags&1024)?tbl.back():0;
         need(!(flags&1024) || (bankWords>0 && bankWords<=2048),"invalid CDF size");
@@ -367,8 +425,8 @@ struct Solo{
         U txGroup=64;
         if(const char* arg=std::getenv("SOLO_TX_GROUP"))txGroup=std::stoul(arg);
         need(txGroup==32 || txGroup==64,"transform group");
-        U values[]={0,flags&512u,cacheLanes,64,flags&65536u,flags&8388608u,(flags&(1u<<27))?2u:U(bool(flags&16777216u)),(flags>>25)&7u,rangeCoop};
-        VkSpecializationInfo spec{(flags&1024)?9u:3u,fields,(flags&1024)?sizeof values:3*sizeof(U),values};
+        U values[]={0,flags&512u,cacheLanes,64,flags&65536u,flags&8388608u,(flags&(1u<<27))?2u:U(bool(flags&16777216u)),(flags>>25)&7u,rangeCoop,flags};
+        VkSpecializationInfo spec{(flags&1024)?10u:3u,fields,(flags&1024)?sizeof values:3*sizeof(U),values};
         cp.stage.pSpecializationInfo=&spec;
         for(U i=0;i<((flags&1024)?22u:10u);i++){
             if(i>=10 && i<=12 && !(flags&2048))continue;
@@ -382,29 +440,35 @@ struct Solo{
             check(vkCreateComputePipelines(dev,cache,1,&cp,nullptr,&pipes[i]));
         }
         saveCache();
-        VkCommandPoolCreateInfo poolInfo{};poolInfo.sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-        poolInfo.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;poolInfo.queueFamilyIndex=family;
-        check(vkCreateCommandPool(dev,&poolInfo,nullptr,&pool));
-        VkCommandBufferAllocateInfo ca{};ca.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-        ca.commandPool=pool;ca.commandBufferCount=1;check(vkAllocateCommandBuffers(dev,&ca,&cmd));
-        VkFenceCreateInfo fi{};fi.sType=VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;check(vkCreateFence(dev,&fi,nullptr,&fence));
-        VkCommandBufferBeginInfo begin{};begin.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-        check(vkBeginCommandBuffer(cmd,&begin));
-        VkBufferCopy upload{0,0,tbl.size()*4};
-        if(!directInput && !inBound)vkCmdCopyBuffer(cmd,buf[0],buf[2],1,&upload);
-        VkMemoryBarrier barrier{};barrier.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-        barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_SHADER_READ_BIT;
-        vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             0,1,&barrier,0,nullptr,0,nullptr);
-        submit();
+        for(U k=0;k<depth;k++){
+            Slot& s=slots[k];
+            VkCommandPoolCreateInfo poolInfo{};poolInfo.sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+            poolInfo.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;poolInfo.queueFamilyIndex=family;
+            check(vkCreateCommandPool(dev,&poolInfo,nullptr,&s.pool));
+            VkCommandBufferAllocateInfo ca{};ca.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+            ca.commandPool=s.pool;ca.commandBufferCount=1;check(vkAllocateCommandBuffers(dev,&ca,&s.cmd));
+            VkFenceCreateInfo fi{};fi.sType=VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;check(vkCreateFence(dev,&fi,nullptr,&s.fence));
+            VkCommandBufferBeginInfo begin{};begin.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            check(vkBeginCommandBuffer(s.cmd,&begin));
+            VkBufferCopy upload{0,0,tbl.size()*4};
+            if(!directInput && !inBound)vkCmdCopyBuffer(s.cmd,s.transport,s.source,1,&upload);
+            VkMemoryBarrier barrier{};barrier.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+            barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_SHADER_READ_BIT;
+            vkCmdPipelineBarrier(s.cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 0,1,&barrier,0,nullptr,0,nullptr);
+            submit(s);wait(s);
+        }
     }
-    U *input()const{return inHost?inHost:host;}
-    void submit(){
-        check(vkEndCommandBuffer(cmd));check(vkResetFences(dev,1,&fence));
-        VkSubmitInfo sub{};sub.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO;sub.commandBufferCount=1;sub.pCommandBuffers=&cmd;
-        check(vkQueueSubmit(queue,1,&sub,fence));check(vkWaitForFences(dev,1,&fence,VK_TRUE,10000000000ULL));
+    U *input(U k)const{return inHost?inHost:slots[k].host;}
+    void submit(Slot& s){
+        check(vkEndCommandBuffer(s.cmd));check(vkResetFences(dev,1,&s.fence));
+        VkSubmitInfo sub{};sub.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO;sub.commandBufferCount=1;sub.pCommandBuffers=&s.cmd;
+        check(vkQueueSubmit(queue,1,&sub,s.fence));
     }
-    U encode(U w,U height,U frame,U q,U limit,U trace,U gop,U zone){
+    void wait(Slot& s){check(vkWaitForFences(dev,1,&s.fence,VK_TRUE,10000000000ULL));}
+    void send(U slot,U w,U height,U frame,U q,U limit,U trace,U gop,U zone){
+        Slot& s=slots[slot];
+        const VkCommandBuffer cmd=s.cmd;
         const bool v2=(flags&1024)!=0;
         U cols=w/64,rows=(height+63)/64,blocks=cols*rows;
         U tc,tr;tileGrid(cols,rows,height,flags&(1u<<28),tc,tr);
@@ -417,13 +481,13 @@ struct Solo{
         U syntaxJobs=split?w/8*(height/8):jobs;
         check(vkResetCommandBuffer(cmd,0));VkCommandBufferBeginInfo bi{};bi.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         check(vkBeginCommandBuffer(cmd,&bi));
-        vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pl,0,1,&ds,0,nullptr);
+        vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pl,0,1,&s.set,0,nullptr);
         if(queries){
-            vkCmdResetQueryPool(cmd,queries,0,14);
+            vkCmdResetQueryPool(cmd,queries,0,20);
             vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,queries,0);
         }
         VkBufferCopy upload{4*SRC,4*SRC,VkDeviceSize(w)*height*3/2};
-        if(!directInput && !inBound)vkCmdCopyBuffer(cmd,inHost?bufIn:buf[0],buf[2],1,&upload);
+        if(!directInput && !inBound)vkCmdCopyBuffer(cmd,inHost?bufIn:s.transport,s.source,1,&upload);
         for(U stage=0;stage<10;stage++){
             constexpr U order[]={7,6,8,9,0,1,2,3,4,5};U i=order[stage];
             VkMemoryBarrier b{};b.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -457,6 +521,13 @@ struct Solo{
                     U groups[]={key?count*th*4:jobs,pass?(syntaxJobs+63)/64:blocks,
                                 (syntaxJobs+63)/64,(count+lanes-1)/lanes,1,count,
                                 key?((flags&(32768|1u<<26))?blocks:1u):w/32*((height+31)/32),key?1u:(w*height/16+63)/64,jobs,1};
+                    const bool parts=queries && detail && i==0 && !key;
+                    auto mark=[&](U k){
+                        if(!parts)return;
+                        vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&b,0,nullptr,0,nullptr);
+                        vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,queries,14+k);
+                    };
+                    if(!pass)mark(0);
                     if(i==0 && !pass && (wide || (flags&262144))){
                         auto publish=[&](){
                             b.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
@@ -466,6 +537,7 @@ struct Solo{
                         vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipes[15]);
                         vkCmdDispatch(cmd,w/32*((height+31)/32),1,1);
                         publish();
+                        mark(1);
                         bool teacher=split && (flags&4194304);
                         if(teacher){
                             args[4]=1;
@@ -483,9 +555,11 @@ struct Solo{
                             vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipes[16]);
                             vkCmdDispatchIndirect(cmd,buf[1],4*(ctrlV2+24));
                             publish();
+                            mark(2);
                             vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipes[18]);
                             vkCmdDispatchIndirect(cmd,buf[1],4*(ctrlV2+27));
                         }
+                        mark(3);
                         if(teacher){
                             publish();
                             vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipes[21]);
@@ -495,6 +569,7 @@ struct Solo{
                             vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipes[17]);
                             vkCmdDispatchIndirect(cmd,buf[1],4*(ctrlV2+30));
                         }
+                        mark(4);
                         vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipes[0]);
                     }
                     if(i==0 && key && wide && pass){
@@ -513,6 +588,7 @@ struct Solo{
                             vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipes[14]);
                             vkCmdDispatch(cmd,w/8,1,1);
                         }
+                        mark(5);
                         vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipes[0]);
                     }else if(intraP && pass){
                         // Mirror LISTS + 48 * 768 in solo_v2.comp.
@@ -524,12 +600,14 @@ struct Solo{
                     }else vkCmdDispatch(cmd,groups[i],1,1);
                 }
                 // After classification, filtering only touches the reference planes.
-                // Allow independent filter groups to run alongside the serial
-                // range lanes. Profile runs isolate them in "reconstruct".
-                if(i==(queries?1u:3u) && (flags&2048)){
-                    for(U filter=10;filter<=12;filter++){
+                // Deblock next to syntax, then run CDEF alongside the serial
+                // range lanes: the barrier before the range stage covers both.
+                // Profile runs isolate the filters in "reconstruct".
+                if((flags&2048) && (queries?i==1:i==2 || i==3)){
+                    const U first=queries || i==2?10:12,last=queries || i==3?12:11;
+                    for(U filter=first;filter<=last;filter++){
                         if(queries)vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,queries,filter+1);
-                        if(queries || filter>10)vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        if(queries || filter==11)vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&b,0,nullptr,0,nullptr);
                         vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipes[filter]);
                         if(filter==12)vkCmdDispatch(cmd,w/8*(height/8),1,1);
@@ -555,20 +633,74 @@ struct Solo{
         VkMemoryBarrier b{};b.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER;
         b.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;b.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
         vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&b,0,nullptr,0,nullptr);
-        submit();
+        submit(s);
+        s.frame=frame;s.count=count;s.jobs=jobs;s.detail=detail && v2 && split && wide;
+        s.queueLimit=((flags>>19)&15)?w/16*(height/16):(flags&262144)?w/32*((height+31)/32):count;
+    }
+    U finish(U slot){
+        Slot& s=slots[slot];
+        const bool v2=(flags&1024)!=0;
+        const U *out=s.host,frame=s.frame,count=s.count,jobs=s.jobs;
+        wait(s);
         if(queries){
             uint64_t times[14];
             check(vkGetQueryPoolResults(dev,queries,0,v2 && (flags&2048)?14:11,sizeof times,times,8,VK_QUERY_RESULT_64_BIT|VK_QUERY_RESULT_WAIT_BIT));
             if(v2 && (flags&2048))for(U j=0;j<3;j++)
                 filterMs[j]=tickMs*((times[j==2?6:12+j]-times[11+j])&mask);
             for(U i=0;i<10;i++)stageMs[i]=tickMs*((times[i+1]-times[i])&mask);
+            if(s.detail){
+                uint64_t marks[6];
+                check(vkGetQueryPoolResults(dev,queries,14,6,sizeof marks,marks,8,VK_QUERY_RESULT_64_BIT|VK_QUERY_RESULT_WAIT_BIT));
+                for(U i=0;i<5;i++)partMs[i]=tickMs*((marks[i+1]-marks[i])&mask);
+            }
         }
-        if(host[OBU+1])std::fprintf(stderr,"frame %u GPU status %u\n",frame,host[OBU+1]);
-        need(host[OBU+1]==0 && host[OBU+2]==frame && host[OBU+3]==count &&
-             host[OBU]>0 && host[OBU]<(RECON-OBU-4)*4,"GPU output error");
-        need(host[STAT+1]<=(((flags>>19)&15)?w/16*(height/16):(flags&262144)?w/32*((height+31)/32):count) && host[STAT+1]==host[STAT+3],"GPU queue count");
-        if((flags>>19)&15)need(host[STAT+13]==host[STAT+14] && host[STAT+13]<=jobs,"refine count");
-        return host[OBU];
+        if(out[OBU+1])std::fprintf(stderr,"frame %u GPU status %u\n",frame,out[OBU+1]);
+        need(out[OBU+1]==0 && out[OBU+2]==frame && out[OBU+3]==count &&
+             out[OBU]>0 && out[OBU]<(RECON-OBU-4)*4,"GPU output error");
+        need(out[STAT+1]<=s.queueLimit && out[STAT+1]==out[STAT+3],"GPU queue count");
+        if((flags>>19)&15)need(out[STAT+13]==out[STAT+14] && out[STAT+13]<=jobs,"refine count");
+        return out[OBU];
+    }
+};
+// Runs feed(0..n-1) on its own thread, at most two frames ahead of the ones
+// released, and hands any exception to the waiting thread.
+class Feeder{
+    std::mutex lock;std::condition_variable change;
+    U sent=0,released=0;bool stop=false;std::exception_ptr error;std::thread worker;
+public:
+    Feeder(U n,std::function<void(U)> feed){
+        if(!n)return;
+        worker=std::thread([this,n,feed]{
+            try{
+                for(U i=0;i<n;i++){
+                    {
+                        std::unique_lock<std::mutex> hold(lock);
+                        change.wait(hold,[&]{return stop || i<released+2;});
+                        if(stop)return;
+                    }
+                    feed(i);
+                    {std::lock_guard<std::mutex> hold(lock);sent=i+1;}
+                    change.notify_all();
+                }
+            }catch(...){
+                {std::lock_guard<std::mutex> hold(lock);error=std::current_exception();}
+                change.notify_all();
+            }
+        });
+    }
+    ~Feeder(){
+        {std::lock_guard<std::mutex> hold(lock);stop=true;}
+        change.notify_all();
+        if(worker.joinable())worker.join();
+    }
+    void await(U i){
+        std::unique_lock<std::mutex> hold(lock);
+        change.wait(hold,[&]{return sent>i || error;});
+        if(sent<=i)std::rethrow_exception(error);
+    }
+    void release(){
+        {std::lock_guard<std::mutex> hold(lock);released++;}
+        change.notify_all();
     }
 };
 static void runEncode(int argc,char **argv,Solo& gpu){
@@ -611,8 +743,8 @@ static void runEncode(int argc,char **argv,Solo& gpu){
         if(const char* arg=std::getenv("SOLO_WARMUP"))warmup=std::stoul(arg);
         need(warmup<=1000,"SOLO_WARMUP 0..1000");
         if(warmup){
-            std::memset(gpu.input()+Solo::SRC,0,frameBytes);
-            for(U i=0;i<warmup;i++)gpu.encode(w,h,i,q,limit,0,gop,zone);
+            for(U k=0;k<gpu.depth;k++)std::memset(gpu.input(k)+Solo::SRC,0,frameBytes);
+            for(U i=0;i<warmup;i++){gpu.send(i%gpu.depth,w,h,i,q,limit,0,gop,zone);gpu.finish(i%gpu.depth);}
             std::fprintf(stderr,"warmup=%u\n",warmup);
         }
         U header[]={0x46494b44u,32u<<16,0x31305641u,w|(h<<16),60,1,n,0};
@@ -621,23 +753,40 @@ static void runEncode(int argc,char **argv,Solo& gpu){
         timing<<"frame,bytes,ms";
         if(gpu.queries)timing<<",setup,search,refine,fraction,dct,reconstruct,syntax,range,header,pack,read_ms,submit_wait_ms,write_ms";
         if(gpu.queries && (gpu.flags&1024))timing<<",dlf_v,dlf_h,cdef";
-        timing<<",q,queued,votes,executed,skip16,skip32,skip64,cdf,fractional,deadzone,coded32,splits,wide,split8_leaves,refine_queued,refine_executed,me_votes,merge_votes,split_votes,guard_overrides,rule_heavy16,ai_votes,split_queued,split_executed,split_accepted,wide_selected,wide_coded,compound16,compound32,compound_fractional,adst_dct,dct_adst,adst_adst,adst8,adst16,flags,kbps\n";
+        timing<<",q,queued,votes,executed,skip16,skip32,skip64,cdf,fractional,deadzone,coded32,splits,wide,split8_leaves,refine_queued,refine_executed,me_votes,merge_votes,split_votes,guard_overrides,rule_heavy16,ai_votes,split_queued,split_executed,split_accepted,wide_selected,wide_coded,compound16,compound32,compound_fractional,adst_dct,dct_adst,adst_adst,adst8,adst16,flags,kbps";
+        if(gpu.detail)timing<<",route,split_me,split_tx,wide_tx,inter_tx";
+        timing<<"\n";
         std::ofstream route,heads;
         if(trace && (gpu.flags>>25))heads.open(prefix+".heads",std::ios::binary);
         need(!(gpu.flags&4194304) || trace,"teacher requires trace");
         if(trace && (((gpu.flags>>19)&15) || (!(gpu.flags&1024) && (gpu.flags&24))))route.open(prefix+".route",std::ios::binary);
         double cpuStart=cpuMs();
         auto start=Clock::now();
+        // Traces share debug records between frames, so they run one at a time.
+        const U depth=trace?1:gpu.depth;
+        struct Stamp{Clock::time_point begin,sent;} stamps[2];
+        auto feed=[&](U i){
+            const U k=i%depth;
+            stamps[k].begin=Clock::now();
+            need(std::fread(gpu.input(k)+Solo::SRC,1,frameBytes,input)==frameBytes,"input read");
+            stamps[k].sent=Clock::now();
+            gpu.send(k,w,h,i,q,limit,trace,gop,zone);
+        };
+        // With two slots, a feeder reads and submits the next frame while this
+        // thread waits for the current one and writes it out immediately.
+        Feeder feeder(depth==2?n:0,feed);
         for(U i=0;i<n;i++){
-            auto t=Clock::now();
-            need(std::fread(gpu.input()+Solo::SRC,1,frameBytes,input)==frameBytes,"input read");
-            auto queued=Clock::now();
-            U bytes=gpu.encode(w,h,i,q,limit,trace,gop,zone);
+            const U slot=i%depth;
+            if(depth==2)feeder.await(i);
+            else feed(i);
+            U bytes=gpu.finish(slot);
+            const auto t=stamps[slot].begin,queued=stamps[slot].sent;
             auto done=Clock::now();
+            const U *host=gpu.slots[slot].host;
             U fh[]={bytes,i,0};
-            output.write((char*)fh,12);output.write((char*)(gpu.host+Solo::OBU+4),bytes);
+            output.write((char*)fh,12);output.write((char*)(host+Solo::OBU+4),bytes);
             if(pipeOut)output.flush();
-            if(trace)recon.write((char*)(gpu.host+Solo::RECON),w*h*3/2);
+            if(trace)recon.write((char*)(host+Solo::RECON),w*h*3/2);
             need(output && recon,"frame write");
             timing<<i<<","<<bytes<<","<<std::chrono::duration<double,std::milli>(Clock::now()-t).count();
             if(gpu.queries){
@@ -647,22 +796,25 @@ static void runEncode(int argc,char **argv,Solo& gpu){
                     <<","<<std::chrono::duration<double,std::milli>(Clock::now()-done).count();
                 if(gpu.flags&1024)for(double ms:gpu.filterMs)timing<<","<<ms;
             }
-            for(U k=0;k<10;k++)timing<<","<<gpu.host[Solo::STAT+k];
-            for(U k=10;k<13;k++)timing<<","<<((gpu.flags&393216)?gpu.host[Solo::STAT+k]:0);
-            timing<<","<<((gpu.flags&262144)?4*gpu.host[Solo::STAT+11]:0);
-            auto stat=[&](U k){return (gpu.flags&393216)?gpu.host[Solo::STAT+k]:0u;};
+            for(U k=0;k<10;k++)timing<<","<<host[Solo::STAT+k];
+            for(U k=10;k<13;k++)timing<<","<<((gpu.flags&393216)?host[Solo::STAT+k]:0);
+            timing<<","<<((gpu.flags&262144)?4*host[Solo::STAT+11]:0);
+            auto stat=[&](U k){return (gpu.flags&393216)?host[Solo::STAT+k]:0u;};
             for(U k=13;k<=19;k++)timing<<","<<stat(k);
             timing<<","<<stat(15)+stat(16)+stat(17)<<","<<stat(1)<<","<<stat(3)<<","<<stat(11)<<","<<stat(12)<<","<<stat(10);
             if(trace && (gpu.flags>>25)){
                 const U sb=w/64*((h+63)/64);
-                need(bool(heads.write((char*)(gpu.host+2630000),sb*10*4)),"AQ trace");
-                need(bool(heads.write((char*)(gpu.host+2635120),sb*16*14*4)),"TX trace");
+                need(bool(heads.write((char*)(host+2630000),sb*10*4)),"AQ trace");
+                need(bool(heads.write((char*)(host+2635120),sb*16*14*4)),"TX trace");
             }
             if(trace && ((gpu.flags>>19)&15) && i%gop)
-                need(bool(route.write((char*)(gpu.host+2300000),w/16*(h/16)*40*4)),"Jev trace write");
-            for(U k=20;k<28;k++)timing<<","<<((gpu.flags&1024)?gpu.host[Solo::STAT+k]:0u);
-            timing<<","<<gpu.flags<<","<<gpu.kbps<<"\n";
-            if(trace && !(gpu.flags&1024) && (gpu.flags&24) && i%gop)need(bool(route.write((char*)(gpu.host+Solo::STAT+64),w/64*((h+63)/64)*24)),"route write");
+                need(bool(route.write((char*)(host+2300000),w/16*(h/16)*40*4)),"Jev trace write");
+            for(U k=20;k<28;k++)timing<<","<<((gpu.flags&1024)?host[Solo::STAT+k]:0u);
+            timing<<","<<gpu.flags<<","<<gpu.kbps;
+            if(gpu.detail)for(double ms:gpu.partMs)timing<<","<<ms;
+            timing<<"\n";
+            if(trace && !(gpu.flags&1024) && (gpu.flags&24) && i%gop)need(bool(route.write((char*)(host+Solo::STAT+64),w/64*((h+63)/64)*24)),"route write");
+            if(depth==2)feeder.release();
         }
         output.flush();if(trace)recon.flush();timing.flush();need(output && timing && recon,"flush");
         auto end=Clock::now();

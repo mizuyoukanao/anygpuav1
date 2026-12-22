@@ -1,7 +1,8 @@
 // Shared C-ABI Vulkan Compute Solo AV1 Encoder core library.
-// Reuses the verified Phase 8A/8B Vulkan compute pipeline without external codec dependencies.
+// Reuses the verified Phase 8A-10 Vulkan compute pipeline without external codec dependencies.
 #include "solo_api.h"
 #include <vulkan/vulkan.h>
+#include "solo_accel.h"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -252,6 +253,9 @@ struct SoloEncoder {
     U zone = 48;
     U lanes = 1;
     U flags = SOLO_FLAGS_QUALITY;
+    SoloAccel accel;
+    bool useDot = false;
+    const char *accelText = "dp4a=0 coopmat=0";
     U txRatio = 6;
     U frameIdx = 0;
     bool directInput = false;
@@ -312,7 +316,7 @@ struct SoloEncoder {
         std::snprintf(name, sizeof(name), "solo-%04x-%04x-%016llx-%u.cache",
                       props.vendorID, props.deviceID,
                       static_cast<unsigned long long>(fingerprint(shader.data(), shader.size() * 4)),
-                      flags & 512u);
+                      flags);
 
         // Try assetDir first; fall back to OS temp directory when installed under Program Files.
         std::error_code ec;
@@ -410,7 +414,7 @@ struct SoloEncoder {
         need(cfg.warmup <= 1000, "warmup must be 0..1000");
 
         need(!(flags & 65536u) || (flags & 2048u), "GOLDEN requires filtered reference output");
-        need(flags < (1u << 31) && (!(flags & (1u << 28)) || (flags & 1024u)) &&
+        need((!(flags & (1u << 28)) || (flags & 1024u)) &&
              (!(flags & 8388608u) || (flags & 65536u)),
              "unsupported flags combination");
         need(!(flags >> 25) || ((flags & (1u << 25)) && (flags & 491431u) == 491431u && !(flags & 4194304u)),
@@ -418,6 +422,7 @@ struct SoloEncoder {
         need(!(flags & (1u << 28)) || (flags & (1u << 25)), "balanced tiles require Jev v2");
         need(!(flags & (1u << 29)) || (flags & (1u << 25)), "Phase 8B requires Jev v2");
         need(!(flags & (1u << 30)) || (flags & (1u << 29)), "Phase 9 requires Phase 8B");
+        need(!(flags & (1u << 31)) || flags == SOLO_FLAGS_PHASE10, "Phase 10 requires the exact Phase 9 base");
         need(!(flags & (1u << 27)) || !(flags & 16777216u), "choose one TX set");
         U jev = (flags >> 19) & 15u;
         need(!jev || ((jev == 1 || jev == 2 || jev == 4 || jev == 8) &&
@@ -430,7 +435,7 @@ struct SoloEncoder {
         VkApplicationInfo app{};
         app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
         app.pApplicationName = "AnyGPU Solo AV1";
-        app.apiVersion = VK_API_VERSION_1_1;
+        app.apiVersion = SoloAccel::apiVersion();
         VkInstanceCreateInfo ci{};
         ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
         ci.pApplicationInfo = &app;
@@ -517,6 +522,23 @@ struct SoloEncoder {
         di.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         di.queueCreateInfoCount = 1;
         di.pQueueCreateInfos = &qi;
+        // Optional speedups. The Vulkan 1.1 shader is the bit-exact fallback.
+        const bool v2 = (flags & 1024u) != 0;
+        assetDir = resolveAssetDir(cfg.asset_dir, v2);
+        accel.probe(instance, gpu, props.apiVersion);
+        std::error_code ec;
+        useDot = v2 && accel.useDot(SoloAccel::choice("SOLO_DP4A")) &&
+                 fs::is_regular_file(assetDir / "solo_v2_dp4a.spv", ec);
+        if (useDot)
+            accelText = "dp4a=1 coopmat=0";
+        (void)SoloAccel::choice("SOLO_COOPMAT"); // validated only: no matrix kernel beat the scalar one
+        VkPhysicalDeviceVulkan13Features f13{};
+        f13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+        f13.shaderIntegerDotProduct = useDot ? VK_TRUE : VK_FALSE;
+        // SPIR-V 1.6 declares workgroup sizes with LocalSizeId, which needs maintenance4.
+        f13.maintenance4 = f13.shaderIntegerDotProduct;
+        if (useDot)
+            di.pNext = &f13;
         checkVk(vkCreateDevice(gpu, &di, nullptr, &dev));
         vkGetDeviceQueue(dev, family, 0, &queue);
 
@@ -642,8 +664,6 @@ struct SoloEncoder {
                     : inMode == SOLO_INPUT_WC ? "wc"
                     : "rebar";
 
-        const bool v2 = (flags & 1024u) != 0;
-        assetDir = resolveAssetDir(cfg.asset_dir, v2);
         auto tbl = readWords(assetDir / (v2 ? "av1_tables_v2.bin" : "av1_tables.bin"));
         need(tbl.size() < SRC, "AV1 table overflow");
         std::copy(tbl.begin(), tbl.end(), host);
@@ -687,7 +707,7 @@ struct SoloEncoder {
         lo.pPushConstantRanges = &range;
         checkVk(vkCreatePipelineLayout(dev, &lo, nullptr, &pl));
 
-        auto shader = readWords(assetDir / (v2 ? "solo_v2.spv" : "solo.spv"));
+        auto shader = readWords(assetDir / (useDot ? "solo_v2_dp4a.spv" : v2 ? "solo_v2.spv" : "solo.spv"));
         openCache(props, shader);
         VkShaderModuleCreateInfo mi{};
         mi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
@@ -705,7 +725,8 @@ struct SoloEncoder {
         VkSpecializationMapEntry fields[] = {
             {0, 0, sizeof(U)},       {1, sizeof(U), sizeof(U)},     {2, 2 * sizeof(U), sizeof(U)},
             {3, 3 * sizeof(U), sizeof(U)}, {4, 4 * sizeof(U), sizeof(U)}, {5, 5 * sizeof(U), sizeof(U)},
-            {6, 6 * sizeof(U), sizeof(U)}, {7, 7 * sizeof(U), sizeof(U)}, {8, 8 * sizeof(U), sizeof(U)}
+            {6, 6 * sizeof(U), sizeof(U)}, {7, 7 * sizeof(U), sizeof(U)}, {8, 8 * sizeof(U), sizeof(U)},
+            {9, 9 * sizeof(U), sizeof(U)}
         };
         U bankWords = v2 ? tbl.back() : 0u;
         need(!v2 || (bankWords > 0 && bankWords <= 2048u), "invalid CDF table size");
@@ -713,9 +734,9 @@ struct SoloEncoder {
                           : U(lanes == 1u);
         U values[] = {
             0u, flags & 512u, cacheLanes, 64u, flags & 65536u, flags & 8388608u,
-            (flags & (1u << 27)) ? 2u : U(bool(flags & 16777216u)), (flags >> 25) & 7u, rangeCoop
+            (flags & (1u << 27)) ? 2u : U(bool(flags & 16777216u)), (flags >> 25) & 7u, rangeCoop, flags
         };
-        VkSpecializationInfo spec{v2 ? 9u : 3u, fields, v2 ? sizeof(values) : 3u * sizeof(U), values};
+        VkSpecializationInfo spec{v2 ? 10u : 3u, fields, v2 ? sizeof(values) : 3u * sizeof(U), values};
         cp.stage.pSpecializationInfo = &spec;
         for (U i = 0; i < (v2 ? 22u : 10u); i++) {
             if (i >= 10 && i <= 12 && !(flags & 2048u))
@@ -909,9 +930,11 @@ struct SoloEncoder {
                         vkCmdDispatch(cmd, groups[i], 1, 1);
                     }
                 }
-                if (i == 3u && (flags & 2048u)) {
-                    for (U filter = 10; filter <= 12; filter++) {
-                        if (filter > 10) {
+                // Deblock next to syntax, then run CDEF alongside the serial range
+                // lanes: the barrier before the range stage covers both.
+                if ((i == 2u || i == 3u) && (flags & 2048u)) {
+                    for (U filter = i == 2u ? 10 : 12; filter <= (i == 2u ? 11u : 12u); filter++) {
+                        if (filter == 11) {
                             vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                                  0, 1, &b, 0, nullptr, 0, nullptr);
@@ -1015,8 +1038,10 @@ uint32_t solo_preset_flags(const char *name) {
     std::string s;
     for (const char *p = name; *p; p++)
         s.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*p))));
-    if (s == "quality" || s == "9" || s == "phase9" || s == "hq")
+    if (s == "quality" || s == "10" || s == "phase10" || s == "hq")
         return SOLO_FLAGS_QUALITY;
+    if (s == "9" || s == "phase9")
+        return SOLO_FLAGS_PHASE9;
     if (s == "8b" || s == "phase8b")
         return SOLO_FLAGS_PHASE8B;
     if (s == "balanced" || s == "8a" || s == "phase8a" || s == "igpu")
@@ -1120,6 +1145,10 @@ void solo_get_device_name(const SoloEncoder *enc, char *buf, size_t cap) {
 
 const char *solo_get_input_mode(const SoloEncoder *enc) {
     return enc ? enc->inputMode : "";
+}
+
+const char *solo_get_acceleration(const SoloEncoder *enc) {
+    return enc ? enc->accelText : "";
 }
 
 int solo_set_bitrate(SoloEncoder *enc, uint32_t kbps) {

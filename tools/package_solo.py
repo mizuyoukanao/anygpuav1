@@ -5,7 +5,7 @@ from solo_common import sha
 
 def main():
     inputs=['build/solo.exe','build/solo.spv','build/av1_tables.bin',
-            'build/solo_v2.spv','build/av1_tables_v2.bin','docs/solo.md','docs/solo-notices.md','models/solo-v2-jev.json','models/solo-v2-jev-v2.json','docs/solo-v2-jev.md','docs/solo-linux.md']
+            'build/solo_v2.spv','build/solo_v2_dp4a.spv','build/av1_tables_v2.bin','docs/solo.md','docs/solo-notices.md','models/solo-v2-jev.json','models/solo-v2-jev-v2.json','docs/solo-v2-jev.md','docs/solo-linux.md']
     digest={k:sha(Path(k)) for k in inputs}
     tag=hashlib.sha256(json.dumps(digest,sort_keys=True).encode()).hexdigest()[:12]
     folder=Path('reports')

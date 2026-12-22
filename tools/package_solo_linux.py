@@ -16,7 +16,7 @@ from solo_v2_tables import butterflies
 TOOLS = """solo.cpp build_solo.sh solo_linux_test.sh solo_linux_test.py solo_common.py
 check_solo_edges.py check_solo.py pace_solo.py solo_memory.py pattern.py solo_trace.py
 solo_tables.py solo_table_inputs.py solo_v2_tables.py train_solo.py train_solo_v2.py train_jev7b.py live_input.py""".split()
-ASSETS = ['build/'+name for name in ('solo.spv','solo_v2.spv','av1_tables.bin','av1_tables_v2.bin')]
+ASSETS = ['build/'+name for name in ('solo.spv','solo_v2.spv','solo_v2_dp4a.spv','av1_tables.bin','av1_tables_v2.bin')]
 DOCS = ['docs/'+name+'.md' for name in ('solo','solo-linux','solo-v2-jev','solo-notices')]
 
 

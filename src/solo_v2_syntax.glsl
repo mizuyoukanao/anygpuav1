@@ -465,7 +465,7 @@ uint adaptSymbol(uint word,uint bank){
 }
 void codeSymbol(uint item){
     if((item&0x80000000u)!=0){golomb(item);return;}
-    uint scale=rng>>8,tail=(item>>20)&1023;
+    uint scale=(rng>>8)&255,tail=(item>>20)&1023;
     uint upper=(item&0x40000000u)!=0?rng:((scale*(item&1023))>>1)+4*(tail+1);
     uint lower=((scale*((item>>10)&1023))>>1)+4*tail;
     low+=rng-upper;

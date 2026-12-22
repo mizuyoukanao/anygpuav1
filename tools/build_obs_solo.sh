@@ -17,4 +17,4 @@ g++ -std=c++17 -O2 -fPIC -shared -Wall -Wextra \
 
 echo "Built build/obs-solo/anygpuav1_solo.so"
 echo "Install to: ~/.config/obs-studio/plugins/anygpuav1_solo/bin/64bit/anygpuav1_solo.so"
-echo "Copy build/solo_v2.spv and build/av1_tables_v2.bin into the same directory."
+echo "Copy build/solo_v2.spv, build/solo_v2_dp4a.spv and build/av1_tables_v2.bin into the same directory."

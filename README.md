@@ -30,19 +30,21 @@
 
 > 各数値は Vulkan Compute 単体（専用ハードウェアエンコーダ不使用）での実測値です。テスト条件（実写 1080p60 / 合成テスト `pattern.py` / 世代フラグ）の違いを明記しています。
 
-### 1. 最新主力設定（Phase 9: `quality` / `SOLO_FLAGS=1914142631`）
+### 1. 最新主力設定（Phase 10: `quality` / `SOLO_FLAGS=4061626279`）
 
-| GPU | OS | 解像度・ビットレート | 素材 | 速度 (fps) | フレーム中央値 (p50) | 60 Hz リアルタイム (600f) |
+| GPU | OS | 解像度・ビットレート | 素材 | 速度 (fps) | 60 Hz 入力時の 1 枚の往復 (中央値) | 60 Hz リアルタイム (600f) |
 |---|---|---|---|---:|---:|---|
-| **NVIDIA GeForce RTX 5070 Ti** | Windows | 1080p / 8 Mbps | 実写 2 種 | **491.3 – 516.2 fps** | 1.90 – 2.00 ms | **0 / 1,200 late** (p99 4.65–4.91 ms) |
-| **NVIDIA GeForce RTX 5070 Ti** | Windows | 1080p / 8 Mbps | `pattern.py` | **557.8 fps** | 1.76 ms | 余裕で 60 fps 維持 |
-| **NVIDIA GeForce RTX 5070 Ti** | Windows | 720p / 5 Mbps | `pattern.py` | **917.4 fps** | 1.08 ms | 余裕で 60 fps 維持 |
-| **AMD Radeon 内蔵 GPU (2-CU 級 iGPU)** | Windows | 720p / 5 Mbps | 実写 2 種 | **80.0 – 85.7 fps** | 11.7 – 12.5 ms | 厳密 0-late は `balanced` 推奨（下記） |
-| **AMD Radeon 内蔵 GPU (2-CU 級 iGPU)** | Windows | 720p / 5 Mbps (`balanced`) | 実写 2 種 | **91.0 – 104.0 fps** | 9.6 – 11.0 ms | **0 / 1,200 late** |
+| **NVIDIA GeForce RTX 5070 Ti** | Windows | 1080p / 8 Mbps | 実写 2 種 | **671.2 – 706.6 fps** | 2.5–2.6 ms | **0 / 1,200 late** (p99 4.6–4.8 ms) |
+| **NVIDIA GeForce RTX 5070 Ti** | Windows | 1080p / 8 Mbps | `pattern.py` | **866.5 fps** | — | — |
+| **NVIDIA GeForce RTX 5070 Ti** | Windows | 720p / 5 Mbps | `pattern.py` | **1395.0 fps** | — | — |
+| **AMD Radeon 内蔵 GPU (2-CU 級 iGPU)** | Windows | 720p / 5 Mbps | 実写 2 種 | **95.7 – 97.1 fps** | 12.9 ms | 8 / 600・1 / 600 late（主にキーフレーム） |
+| **AMD Radeon 内蔵 GPU (2-CU 級 iGPU)** | Windows | 720p / 5 Mbps (`balanced`、Phase 9 時の測定) | 実写 2 種 | **91.0 – 104.0 fps** | — | **0 / 1,200 late** |
+
+> fps は CLI の既定（2 枚同時投入）での値です。OBS / FFmpeg / AviUtl2 プラグインは 1 枚ずつ処理するため、これより 1/4 ほど低くなります（内蔵 GPU では約 5%）。
 
 ### 2. マルチ GPU 横断実測（Phase 7B 基準 `SOLO_FLAGS=35094439` / 軽量 `423`、`pattern.py`・8 Mbps）
 
-> 下記は Windows / Linux 各 GPU でのクロスプラットフォーム動作確認・性能測定値です（Phase 8A〜9 で単体 GPU はさらに高速化・高画質化されています）。
+> 下記は Windows / Linux 各 GPU でのクロスプラットフォーム動作確認・性能測定値です（Phase 8A〜10 で単体 GPU はさらに高速化・高画質化されています）。
 
 | GPU | OS | 1080p (`35094439`) | 720p (`35094439`) | 1080p 軽量 (`423`) | 720p 軽量 (`423`) | 備考 |
 |---|---|---:|---:|---:|---:|---|
@@ -57,12 +59,13 @@
 
 | エンコーダ / 設定 | 実写 B (VMAF / PSNR-Y / SSIM) | 実写 A (VMAF / PSNR-Y / SSIM) |
 |---|---|---|
-| **Solo GPU AV1 Phase 9 (`1914142631`)** | **87.861 / 34.131 / 0.98967** | **80.126 / 30.260 / 0.97004** |
+| **Solo GPU AV1 Phase 10 (`4061626279`)** | **88.590 / 34.410 / 0.99000** | **81.660 / 30.524 / 0.97037** |
+| Solo GPU AV1 Phase 9 (`1914142631`) | 87.861 / 34.131 / 0.98967 | 80.126 / 30.260 / 0.97004 |
 | Solo GPU AV1 Phase 8B (`840400807`) | 87.465 / 33.917 / 0.98896 | 80.178 / 30.232 / 0.97002 |
 | Solo GPU AV1 Phase 8A (`303529895`) | 86.050 / 33.413 / 0.98793 | 78.336 / 29.959 / 0.96650 |
 | SVT-AV1 v4.3.0 Preset 11 RTC（CPU 参考値） | 88.836 / 35.356 / 0.98898 | 78.553 / 30.627 / 0.96306 |
 
-- 実写 A では **VMAF・SSIM ともに SVT-AV1 P11 RTC を上回り**、実写 B でも **SSIM で SVT-AV1 P11 RTC を上回る**画質に到達しています（VMAF 差も −0.98 まで接近）。
+- Phase 10 は実写 A の VMAF と、両素材の SSIM で SVT-AV1 P11 RTC を上回ります。実写 B の VMAF はまだ 0.25 低く、PSNR-Y は両素材とも SVT-AV1 が上です。
 
 ---
 
@@ -83,7 +86,7 @@ flowchart LR
 
     subgraph Core["共有 C-ABI コア"]
         API["src/solo_api.h / src/solo_core.cpp"]
-        TBL["av1_tables_v2.bin + solo_v2.spv"]
+        TBL["av1_tables_v2.bin + solo_v2.spv\n(対応 GPU では solo_v2_dp4a.spv)"]
     end
 
     subgraph GPU["Vulkan 1.1 Compute 1-Submit パイプライン (src/solo_v2.comp)"]
@@ -113,12 +116,14 @@ anygpuav1/
 ├── src/                          # エンコーダコア & Vulkan Compute シェーダ
 │   ├── solo_api.h                #   C-ABI 公開ヘッダ (I420 / NV12 入力, OBU/AV1C 出力)
 │   ├── solo_core.cpp             #   共有エンコーダコア実装 (動的ビットレート・強制キーフレーム対応)
+│   ├── solo_accel.h              #   Vulkan 1.3 機能の実行時検出 (DP4a / 協調行列)
 │   ├── solo_v2.comp              #   Solo v2 メイン Compute シェーダ (エントリ & ステージ制御)
 │   ├── solo_v2_me.glsl           #   階層 ME・全 256 画素 1/4 画素探索・GOLDEN 時間外挿探索
 │   ├── solo_v2_route.glsl        #   GPU-MCU 間接キュー・Jev v2 整数 MLP・レート制御
 │   ├── solo_v2_tx.glsl           #   DCT/ADST 変換・量子化・再構成・輝度 7/色差 5 モードイントラ
 │   ├── solo_v2_filters.glsl      #   デブロッキング (DLF) & Wave32/Wave64 CDEF
 │   ├── solo_v2_syntax.glsl       #   AV1 構文生成・協調レンジコーダ・OBU ヘッダ/パック
+│   ├── solo_dot.glsl             #   DP4a 版シェーダ用の整数内積
 │   ├── solo_regular.glsl         #   8 タップ EIGHTTAP_REGULAR 補間
 │   ├── solo_fraction.glsl        #   v1 小数画素補助
 │   └── solo.comp                 #   v1 互換シェーダ (flags=423/951)
@@ -156,7 +161,8 @@ anygpuav1/
 
 | プリセット | `SOLO_FLAGS` | 推奨用途 |
 |---|---:|---|
-| **`quality`**（既定） | `1914142631` | 単体 GPU 全般（Phase 9・最高画質、RTX 5070 Ti で ~500 fps） |
+| **`quality`**（既定） | `4061626279` | 単体 GPU 全般（Phase 10・最高画質） |
+| **`9`** | `1914142631` | 前の主力（Phase 9） |
 | **`balanced`** | `303529895` | 2-CU 級 iGPU の 720p60 厳密 0-late や省負荷重視（Phase 8A + 均等タイル） |
 | **`fast`** | `35094439` | 軽量動作・旧世代比較用（Phase 7B Jev v2） |
 
@@ -177,9 +183,9 @@ anygpuav1/
 # 1. シェーダ・テーブル生成と CLI (build/solo.exe) ビルド
 pwsh -NoProfile -File tools/build_solo.ps1
 
-# 2. テスト映像を生成してエンコード実行 (1080p60 / 8 Mbps / Phase 9)
+# 2. テスト映像を生成してエンコード実行 (1080p60 / 8 Mbps / Phase 10)
 python tools/pattern.py --raw-yuv build/test.yuv
-$env:SOLO_FLAGS='1914142631'
+$env:SOLO_FLAGS='4061626279'
 $env:SOLO_KBPS='8000'
 .\build\solo.exe build\test.yuv build\out.ivf 1920 1080 120 0 160 build\timing 64 0 120 56
 

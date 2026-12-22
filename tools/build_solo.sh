@@ -29,7 +29,7 @@ trap 'rm -f -- "$probe"' EXIT
 int main() { uint32_t count=0; return vkEnumerateInstanceLayerProperties(&count,nullptr); }
 CPP
 
-for file in build/{solo.spv,solo_v2.spv,av1_tables.bin,av1_tables_v2.bin}; do
+for file in build/{solo.spv,solo_v2.spv,solo_v2_dp4a.spv,av1_tables.bin,av1_tables_v2.bin}; do
     if [[ ! -s "$file" ]]; then rebuild=1; fi
 done
 if (( rebuild )); then
@@ -42,5 +42,5 @@ if (( rebuild )); then
     python3 tools/solo_tables.py --v1-only
     python3 tools/solo_v2_tables.py
 fi
-"$CXX" -std=c++17 -O3 -Wall -Wextra tools/solo.cpp -o build/solo -lvulkan
+"$CXX" -std=c++17 -O3 -Wall -Wextra tools/solo.cpp -o build/solo -lvulkan -pthread
 echo "Built build/solo with $CXX"

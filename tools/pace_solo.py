@@ -50,7 +50,7 @@ def main():
     files={f:sha(Path(f)) for f in ('tools/solo.cpp','src/solo.comp','src/solo_fraction.glsl','src/solo_regular.glsl',solo_exe().as_posix(),'build/solo.spv','build/av1_tables.bin','models/solo-route-v1.json')}
     if cfg.flags&1024:
         for path in [*Path('src').glob('solo_v2*'),Path('tools/solo_v2_tables.py'),
-                     Path('build/solo_v2.spv'),Path('build/av1_tables_v2.bin'),*Path('models').glob('solo-v2-jev*.json')]:
+                     Path('src/solo_dot.glsl'),Path('src/solo_accel.h'),Path('build/solo_v2.spv'),Path('build/solo_v2_dp4a.spv'),Path('build/av1_tables_v2.bin'),*Path('models').glob('solo-v2-jev*.json')]:
             files[path.as_posix()]=sha(path)
     clock=time.perf_counter
     t0=clock()

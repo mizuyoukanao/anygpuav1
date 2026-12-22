@@ -71,7 +71,7 @@ def axes(g):
             for k, pos in enumerate(addr):
                 val = f'v[{k}]'
                 if axis == 'inverseColumn':
-                    val = f'clamp(prediction[{pos}]+(({val}+8)>>4),0,255)'
+                    val = f'clamp(predicted({pos})+(({val}+8)>>4),0,255)'
                 elif col == fwd and shift:
                     val = f'({val}+{1 << (shift-1)})>>{shift}'
                 print(f'        tx[{pos}]={val};', file=g)
@@ -255,6 +255,9 @@ def build(tables, target):
     (target / 'av1_tables_v2.bin').write_bytes(struct.pack(f'<{len(out)}I', *out))
     check_call(['glslc','--target-env=vulkan1.1','-Ibuild','-O','src/solo_v2.comp','-o','build/solo_v2.spv'])
     check_call(['spirv-val','--target-env','vulkan1.1','build/solo_v2.spv'])
+    # Same shader with packed integer dot products for Vulkan 1.3 devices.
+    check_call(['glslc','--target-env=vulkan1.3','-Ibuild','-O','-DSOLO_DP4A','src/solo_v2.comp','-o','build/solo_v2_dp4a.spv'])
+    check_call(['spirv-val','--target-env','vulkan1.3','build/solo_v2_dp4a.spv'])
 
 if __name__ == '__main__':
     from solo_table_inputs import load_tables

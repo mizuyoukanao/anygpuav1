@@ -1,8 +1,25 @@
 # Solo 実験版 — Vulkan Compute だけで AV1 を生成
 
-## Phase 9 の推奨設定（画質・速度両立の主力）
+## Phase 10 の推奨設定（画質・速度両立の主力）
 
-新しい主力フラグは **`SOLO_FLAGS=1914142631`**（Phase 8B の `840400807` + bit 30 `1073741824`）。[Phase 9 測定結果](../results/solo-phase9/report.md)
+主力フラグは **`SOLO_FLAGS=4061626279`**（Phase 9 の `1914142631` + bit 31）。bit 31 はこの組合せでだけ使える。[測定結果](../results/solo-phase10/report.md)、[実験記録](../results/solo-phase10/experiments.md)
+
+```powershell
+$env:SOLO_FLAGS='4061626279'
+$env:SOLO_KBPS='8000'
+.\build\solo.exe input.yuv out.ivf 1920 1080 180 0 160 run 64 0 120 56
+```
+
+- **変更点**: 文脈を見積もる RD 量子化、階層的な QP 配分（高さ 720 以下では遅延を抑えるため緩い）、最も大きいタイルの CDF を次フレームへ引き継ぎ、タイルサイズ欄の短縮。
+- **画質（1080p60、4 点 BD-rate、VMAF / PSNR-Y / SSIM）**: Phase 9 比で captureB −6.61% / −9.90% / −4.77%、captureA −4.21% / −4.75% / −1.27%。8 Mbps の VMAF は 88.59 と 81.66。
+- **速度**: RTX 5070 Ti の 1080p8M で 707 / 671 fps、内蔵 Radeon の 720p5M で 96 / 97 fps。内蔵 GPU の 60 Hz 入力ではキーフレームが遅れるので、遅れ 0 が必要なら `balanced`（`303529895`）を使う。
+- **`SOLO_DP4A=auto|0|1`**: Vulkan 1.3 の整数内積を使う `solo_v2_dp4a.spv` を選ぶ。auto は GPU が accelerated と報告したときだけ使う。出力は同一。
+- **`SOLO_COOPMAT=auto|0|1`**: 協調行列は測定した範囲で scalar に勝てず、現在は使われない。1 を指定すると警告を出して続行する。
+- **`SOLO_INFLIGHT=1|2`**: CLI が同時に投入するフレーム数（既定 2）。出力は同一。`SOLO_PROFILE` 指定時やトレース時は 1 になる。2 のとき CSV の `ms` は順番待ちを含む。
+
+## Phase 9 の推奨設定（前世代）
+
+Phase 9 のフラグは **`SOLO_FLAGS=1914142631`**（Phase 8B の `840400807` + bit 30 `1073741824`）。[Phase 9 測定結果](../results/solo-phase9/report.md)
 
 ```powershell
 $env:SOLO_FLAGS='1914142631'

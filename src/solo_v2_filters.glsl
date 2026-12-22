@@ -3,6 +3,7 @@
 // All reads within a pass use the immutable output of the preceding pass.
 uint lfLevel(uint plane){
     uint level=uint(max(0,int(qp())-40))*32/215;
+    if(phase10())level=level*7/8;
     return plane==0?(balanced()?level*3/2:level):level*3/4;
 }
 uint strengthCode(bool uv){
@@ -256,7 +257,7 @@ void findDirection(){
         if(line>=sub){first+=value;len++;}
         else second+=value;
     }
-    lineCosts[k]=first*first*divTable[len]+second*second*divTable[8-len];
+    lineCosts[k]=(first*first)*divTable[len]+(second*second)*divTable[8-len];
     }
     barrier();
     if(lane<8){

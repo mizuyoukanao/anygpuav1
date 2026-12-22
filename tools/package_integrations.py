@@ -13,18 +13,18 @@ README_TXT = """AnyGPU Solo AV1 - Plugins Package (Windows x64)
 
 Contents:
 1. obs-studio/
-   - anygpuav1_solo.dll, solo_v2.spv, av1_tables_v2.bin
+   - anygpuav1_solo.dll, solo_v2.spv, solo_v2_dp4a.spv, av1_tables_v2.bin
    Copy all 3 files into OBS Studio's 64-bit plugins folder (e.g.
    C:\\Program Files\\obs-studio\\obs-plugins\\64bit\\ or
    %ProgramData%\\obs-studio\\plugins\\anygpuav1_solo\\bin\\64bit\\).
 
 2. aviutl2/
-   - anygpuav1_solo.auo2, solo_v2.spv, av1_tables_v2.bin
+   - anygpuav1_solo.auo2, solo_v2.spv, solo_v2_dp4a.spv, av1_tables_v2.bin
    Copy into AviUtl2's Plugins folder. For MP4/MKV + AAC output, also copy
    ffmpeg/ffmpeg.exe into the same folder (or ensure ffmpeg.exe is on PATH).
 
 3. ffmpeg/
-   - ffmpeg.exe, ffprobe.exe, solo_v2.spv, av1_tables_v2.bin
+   - ffmpeg.exe, ffprobe.exe, solo_v2.spv, solo_v2_dp4a.spv, av1_tables_v2.bin
    Native FFmpeg build with -c:v anygpu_solo_av1 (MP4/MKV/IVF + AAC muxing).
 
 4. ffmpeg-source-patch/
@@ -42,15 +42,18 @@ def main():
         # OBS Studio plugin
         (BUILD / "obs-solo" / "anygpuav1_solo.dll", "obs-studio/anygpuav1_solo.dll"),
         (BUILD / "solo_v2.spv", "obs-studio/solo_v2.spv"),
+        (BUILD / "solo_v2_dp4a.spv", "obs-studio/solo_v2_dp4a.spv"),
         (BUILD / "av1_tables_v2.bin", "obs-studio/av1_tables_v2.bin"),
         # AviUtl2 plugin
         (BUILD / "aviutl2" / "anygpuav1_solo.auo2", "aviutl2/anygpuav1_solo.auo2"),
         (BUILD / "solo_v2.spv", "aviutl2/solo_v2.spv"),
+        (BUILD / "solo_v2_dp4a.spv", "aviutl2/solo_v2_dp4a.spv"),
         (BUILD / "av1_tables_v2.bin", "aviutl2/av1_tables_v2.bin"),
         # FFmpeg native encoder build
         (BUILD / "ffmpeg-solo" / "ffmpeg.exe", "ffmpeg/ffmpeg.exe"),
         (BUILD / "ffmpeg-solo" / "ffprobe.exe", "ffmpeg/ffprobe.exe"),
         (BUILD / "solo_v2.spv", "ffmpeg/solo_v2.spv"),
+        (BUILD / "solo_v2_dp4a.spv", "ffmpeg/solo_v2_dp4a.spv"),
         (BUILD / "av1_tables_v2.bin", "ffmpeg/av1_tables_v2.bin"),
         # Source & scripts for custom builds / Linux
         (ROOT / "src" / "solo_api.h", "ffmpeg-source-patch/solo_api.h"),

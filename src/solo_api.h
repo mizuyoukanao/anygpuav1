@@ -9,7 +9,9 @@ extern "C" {
 #endif
 
 /* Verified Solo GPU AV1 preset flag masks */
-#define SOLO_FLAGS_QUALITY   1914142631u /* Phase 9: unlocked 256px ME, 7-mode Intra, 5-mode Chroma, proj GOLDEN, Wave64 CDEF */
+#define SOLO_FLAGS_PHASE10   4061626279u /* Phase 10: context-aware RD quantizer, layered quality, donor-tile CDFs */
+#define SOLO_FLAGS_PHASE9    1914142631u /* Phase 9: unlocked 256px ME, 7-mode Intra, 5-mode Chroma, proj GOLDEN, Wave64 CDEF */
+#define SOLO_FLAGS_QUALITY   SOLO_FLAGS_PHASE10
 #define SOLO_FLAGS_PHASE8B    840400807u /* Phase 8B: full 16x16 ME, chroma 3-mode ADST, balanced 60 tiles, Jev v2 */
 #define SOLO_FLAGS_BALANCED   303529895u /* Phase 8A: balanced 60 tiles, Jev v2 (faster on iGPUs / older GPUs) */
 #define SOLO_FLAGS_FAST        35094439u /* Phase 7B: Jev v2, legacy tile grid */
@@ -53,7 +55,7 @@ typedef struct SoloConfig {
     uint32_t    qindex;       /* Initial/fixed quantizer index 1..255 (default 160 if 0) */
     uint32_t    gop;          /* Keyframe interval in frames (default 120 if 0) */
     uint32_t    deadzone;     /* Quantization deadzone 32..128 (default 48 if 0) */
-    uint32_t    flags;        /* SOLO_FLAGS_* or SOLO_FLAGS_DEFAULT (Phase 8B Quality) */
+    uint32_t    flags;        /* SOLO_FLAGS_* or SOLO_FLAGS_DEFAULT (Quality) */
     uint32_t    warmup;       /* Cold-start warmup frames (0..1000) */
     int32_t     queue_mode;   /* SoloQueueMode */
     int32_t     input_mode;   /* SoloInputMode */
@@ -71,10 +73,10 @@ typedef struct SoloPacket {
 
 typedef struct SoloEncoder SoloEncoder;
 
-/* Fill cfg with safe defaults (Phase 8B Quality, 60 fps, 8000 kbps, GOP 120). */
+/* Fill cfg with safe defaults (Quality preset, 60 fps, 8000 kbps, GOP 120). */
 void solo_config_default(SoloConfig *cfg);
 
-/* Map preset name ("quality", "balanced", "fast", "rule") to flags, or 0 if unknown. */
+/* Map preset name ("quality"/"10", "9", "8b", "balanced", "fast", "rule") to flags, or 0 if unknown. */
 uint32_t solo_preset_flags(const char *name);
 
 /* Scale user kbps for non-60fps streams so GPU rate control hits exact target rate. */
@@ -98,6 +100,10 @@ void solo_get_device_name(const SoloEncoder *enc, char *buf, size_t cap);
 
 /* Return active input transfer mode string ("direct", "cached", "wc", "rebar"). */
 const char *solo_get_input_mode(const SoloEncoder *enc);
+
+/* Return the active accelerated paths, e.g. "dp4a=1 coopmat=0". They change speed only: the
+ * stream is identical. Override with the environment variables SOLO_DP4A / SOLO_COOPMAT = auto|0|1. */
+const char *solo_get_acceleration(const SoloEncoder *enc);
 
 /* Dynamically update target bitrate in kbps (0 = fixed qindex, 1..100000 = CBR). Returns 0 on success. */
 int solo_set_bitrate(SoloEncoder *enc, uint32_t kbps);

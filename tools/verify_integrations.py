@@ -101,9 +101,9 @@ def main():
         BUILD / "v_auo.mkv",
     ]
     try:
-        # 1. Reference solo.exe (180f captureB 1080p60 8M Phase 9)
+        # 1. Reference solo.exe (180f captureB 1080p60 8M Phase 10)
         env_ref = os.environ.copy()
-        env_ref["SOLO_FLAGS"] = "1914142631"
+        env_ref["SOLO_FLAGS"] = "4061626279"
         env_ref["SOLO_KBPS"] = "8000"
         run([solo_exe, clip, BUILD / "v_ref.ivf", "1920", "1080", "180", "0", "160", BUILD / "v_ref"], env=env_ref)
         ref_hdr, ref_pkts = parse_ivf(BUILD / "v_ref.ivf")

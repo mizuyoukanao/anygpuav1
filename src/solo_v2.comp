@@ -1,6 +1,9 @@
 #version 450
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_GOOGLE_include_directive : require
+#ifdef SOLO_DP4A
+#include "solo_dot.glsl"
+#endif
 #include "av1_tables_v2.glsl"
 // Standalone 8-bit 4:2:0 AV1, balanced multi-SB tiles. No CPU symbol tape.
 // Q15 byte normalization follows av1gpu/entenc.h. See docs/solo-notices.md.
@@ -14,6 +17,8 @@ layout(constant_id=7) const uint jevV2=0;
 // Phase 8A: subgroup size S of the four-subgroup pipelined range stage
 // (fetch, two CDF adapters, coder); 0 keeps the single-lane coder.
 layout(constant_id=8) const uint rangeCoop=0;
+// The whole feature mask, so that unused phases fold away per pipeline.
+layout(constant_id=9) const uint featureFlags=0;
 bool perceptual(){return (jevV2&2)!=0;}
 layout(constant_id=2) const uint cacheCDF=0;
 layout(set=0,binding=0,std430) buffer Transport { uint h[]; };
@@ -44,14 +49,16 @@ const uint SPLIT_INDIRECT=CTRL+24,CHILD_INDIRECT=CTRL+27,WIDE_INDIRECT=CTRL+30;
 const uint SPLIT_JOBS=PARENT+CELLS,CHILD_JOBS=SPLIT_JOBS+8192,WIDE_JOBS=CHILD_JOBS+8192;
 const uint CONSENSUS=WIDE_JOBS+2048,TRACE_BASE=2300000;
 // Second vectors and transform types occupy the unused tail of the device arena.
+// Phase 10 frame-local values: tile size field width, inherited CDF tile.
+const uint TILE_FIELD=CTRL+50,CDF_TILE=CTRL+51;
 const uint MV2=CONSENSUS+8704,PRED2=MV2+CELLS,TX_TYPE=PRED2+CELLS;
-bool jev(){return (p.flags&7864320)!=0;}
-bool adaptive(){return (p.flags&3145728)!=0;}
-bool guarded(){return (p.flags&2097152)!=0;}
+bool jev(){return (featureFlags&7864320)!=0;}
+bool adaptive(){return (featureFlags&3145728)!=0;}
+bool guarded(){return (featureFlags&2097152)!=0;}
 // Diagnostic trace modes: 1 empty, 2 full split, 3 deterministic
 // 17-job cap, 4 full wide. No runtime override in regular encodes.
 uint queueTest(){return p.trace>>1;}
-bool teacher(){return (p.flags&4194304)!=0;}
+bool teacher(){return (featureFlags&4194304)!=0;}
 uint recordAt(uint id){return TRACE_BASE+40*id;}
 #include "jev.glsl"
 // Feature magnitudes are bounded before every dot product.
@@ -70,23 +77,24 @@ bool monitorJob(uint id){return ((id*13+p.frame)&31)==0;}
 uint scaled(uint value,uint step){return value*8/max(1u,step);}
 uint logFeature(uint x){return uint(findMSB(x+1))*16;}
 
-bool coded32(){return (p.flags&131072)!=0;}
-bool split8(){return (p.flags&262144)!=0;}
+bool coded32(){return (featureFlags&131072)!=0;}
+bool split8(){return (featureFlags&262144)!=0;}
 bool routed(){return coded32() || split8();}
 bool wideTx(){return stageID==17 || stageID==19;}
 bool refreshGolden(){return goldenEnable!=0 && (p.frame%p.gop)%16==0;}
 uint refId(uint idx){return goldenEnable!=0?a[REF_ID+idx]:0;}
-bool balanced(){return (p.flags&16384)!=0;}
-bool qualityPlus(){return (p.flags&(1u<<29))!=0;}
-bool phase9(){return (p.flags&(1u<<30))!=0;}
-bool aq(){return perceptual() || (p.flags&32768)!=0;}
-bool advanced(){return (p.flags&4096)!=0;}
-bool qualityMode(){return (p.flags&8192)!=0 && p.kbps!=0;}
-bool filters(){return (p.flags&2048)!=0;}
+bool balanced(){return (featureFlags&16384)!=0;}
+bool qualityPlus(){return (featureFlags&(1u<<29))!=0;}
+bool phase9(){return (featureFlags&(1u<<30))!=0;}
+bool phase10(){return (featureFlags&(1u<<31))!=0;}
+bool aq(){return perceptual() || (featureFlags&32768)!=0;}
+bool advanced(){return (featureFlags&4096)!=0;}
+bool qualityMode(){return (featureFlags&8192)!=0 && p.kbps!=0;}
+bool filters(){return (featureFlags&2048)!=0;}
 bool inter(){return p.frame%p.gop!=0;}
 uint qp(){return a[CTRL+4];}
 uint qctx(){return qp()<=20?0:qp()<=60?1:qp()<=120?2:3;}
-bool adapt(){return inter() && (p.flags&4)!=0;}
+bool adapt(){return inter() && (featureFlags&4)!=0;}
 bool carry(){return adapt() && advanced();}
 bool loadPrevious(){return carry() && p.frame%p.gop>1;}
 uint initWord(uint j){
@@ -295,9 +303,12 @@ void put(uint value){records[cursor++]=value&255;}
 // Read up to four bytes of a tile including its little-endian size
 // prefix. Zero padding in the final word allows a following tile to
 // supply the remainder of a straddling output word.
+// Every tile but the last starts with its size. Phase 10 uses two bytes
+// when all of them fit, which a word-straddling copy still covers.
+uint tileField(){return phase10()?a[TILE_FIELD]:3;}
 uint tileWord(uint id,uint offset,uint bytes){
     uint at=id*STRIDE+DATA;
-    uint prefix=id+1<p.count?3:0;
+    uint prefix=id+1<p.count?tileField():0;
     if(offset<prefix)return ((bytes-1)>>(8*offset))|(a[at]<<(8*(prefix-offset)));
     uint pos=offset-prefix,shift=8*(pos&3);
     uint v=a[at+pos/4]>>shift;
@@ -312,7 +323,7 @@ void bits(uint v,uint n){
     }
 }
 void alignByte(){if(used!=0)bits(0,8-used);}
-shared uint headerSize;
+shared uint headerSize,tileMax;
 void writeNS(uint v,uint n){
     if(n<=1)return;
     uint k=uint(findMSB(n)),m=(2u<<k)-n;
@@ -322,7 +333,20 @@ void writeNS(uint v,uint n){
 void header(uint lane){
     // One lane per tile, including the three-byte size field.
     uint sz=0,sum=0;
-    if(lane<p.count)sum=a[LENGTHS+lane]+3*uint(lane+1<p.count);
+    uint field=3,donor=p.count/2;
+    if(phase10()){
+        if(lane==0)tileMax=0;
+        barrier();
+        if(lane<p.count)atomicMax(tileMax,(a[LENGTHS+lane]<<6)|lane);
+        barrier();
+        field=(tileMax>>6)<=65536?2:3;donor=tileMax&63;
+        if(lane==0){a[TILE_FIELD]=field;a[CDF_TILE]=donor;}
+        // The busiest tile has adapted furthest. Its CDFs seed the next frame.
+        if(carry())for(uint j=lane;j<InitSize;j+=64)
+            a[PREV_CDF+(p.frame&1)*2048+j]=a[donor*STRIDE+CDF+j]&src[CountMasks+j];
+        barrier();
+    }
+    if(lane<p.count)sum=a[LENGTHS+lane]+field*uint(lane+1<p.count);
     borders[lane]=sum;
     if(lane==0){
         cursor=0;accumulator=0;used=0;
@@ -361,7 +385,7 @@ void header(uint lane){
                 writeNS(splitAt(j+1,n,num)-start-1,n-start);
             }
         }
-        if(logs>0){bits(carry()?p.count/2:0,logs);bits(2,2);}
+        if(logs>0){bits(carry()?donor:0,logs);bits(field-1,2);}
         bits(qp(),8);bits(0,5);bits(uint(aq()),1);
         if(aq()){bits(2,2);bits(0,1);} // delta_q step 4, uniform LF
         uint lf=filters()?lfLevel(0):0;
@@ -450,7 +474,16 @@ void main(){
         }
         if(rangeCoop!=0){if(tileID<p.count)tileCoop(tileID,lane);}
         else if(lane<rangeLanes() && tileID*rangeLanes()+lane<p.count)tile(tileID*rangeLanes()+lane);
-        if(carry() && tileID==(p.count/2)/rangeLanes()){
+        if(phase10()){
+            // Header picks the donor tile once every length is known.
+            if(cacheCDF!=0 && carry() && tileID<p.count){
+                memoryBarrierShared();
+                barrier();
+                for(uint j=lane;j<InitSize*rangeLanes();j+=gl_WorkGroupSize.x)
+                    if(tileID*rangeLanes()+j/InitSize<p.count)
+                        a[(tileID*rangeLanes()+j/InitSize)*STRIDE+CDF+j%InitSize]=localCDF[j];
+            }
+        }else if(carry() && tileID==(p.count/2)/rangeLanes()){
             memoryBarrierBuffer();
             barrier();
             uint at=cacheCDF!=0?((p.count/2)%rangeLanes())*InitSize:(p.count/2)*STRIDE;
@@ -461,7 +494,7 @@ void main(){
         header(lane);
     }else if(a[STATUS]==0){
         uint bytes=a[LENGTHS+tileID],start=a[STARTS+tileID];
-        uint end=start+bytes+3*uint(tileID+1<p.count);
+        uint end=start+bytes+tileField()*uint(tileID+1<p.count);
         // Each aligned word belongs to the tile containing its first byte.
         // Non-final tiles have at least three bytes, so only one neighbour
         // is ever needed, including for a one-byte final tile.

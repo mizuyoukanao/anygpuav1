@@ -37,6 +37,10 @@ void centerAQ(){
 void rateControl(){
     if(p.kbps==0)return;
     int q=int(a[CTRL+5]),budget=int((p.kbps*1000+240)/480);
+    if(phase10() && !inter()){
+        a[CTRL+4]=uint(clamp(q-(p.frame==0?18:p.height<=720?-8:22),32,240));
+        return;
+    }
     if(!inter()){
         a[CTRL+4]=uint(clamp(qualityPlus()?(p.frame==0?int(a[CTRL+5])-14:q-18):clamp(q-14,int(p.q)-16,int(p.q)),32,240));
         return;
@@ -47,6 +51,10 @@ void rateControl(){
     a[CTRL+7]=uint((avg*7+sad+4)/8);
     if(qualityMode()){
         uint pos=p.frame%p.gop;
+        // Up to 720p the layers are flatter: small GPUs run those sizes in real
+        // time, and there a large frame costs more latency than it gains.
+        if(phase10())q+=p.height<=720?(pos%16==0?0:pos%4==0?-4:pos%2==0?1:2):pos%16==0?-14:pos%4==0?-8:pos%2==0?3:8;
+        else
         q+=balanced()?(pos%16==0?-6:pos%4==0?-4:2):(pos%16==0?-12:pos%4==0?-8:3);
     }
     a[CTRL+4]=uint(clamp(q+correction+clamp(int(a[CTRL+6])/budget,-12,12),32,255));
@@ -77,23 +85,28 @@ void finishFrame(uint bytes){
 }
 uint sampleRef(uint pos){return (a[previous()+pos/4]>>((pos&3)*8))&255;}
 uint sampleSrc(uint pos){return (src[SRC+pos/4]>>((pos&3)*8))&255;}
+// Each invocation reduces 8x4 source and reference pixels. The half-size
+// pictures hold four pixels per word, the quarter-size ones a single pixel.
 void pyramid(uint id){
     uint size=p.w*p.height/16;
-    if(id>=size)return;
-    uint x=id%(p.w/4),y=id/(p.w/4);
+    if(id>=size/2)return;
+    uint x=id%(p.w/8),y=id/(p.w/8);
     for(uint t=0;t<2;t++){
-        uint total=0;
+        uvec2 total=uvec2(0);
         for(uint j=0;j<2;j++){
-            uint pos=(y*4+j*2)*(p.w/4)+x;
-            uint u=t==0?src[SRC+pos]:a[previous()+pos];
-            uint v=t==0?src[SRC+pos+p.w/4]:a[previous()+pos+p.w/4];
-            uint z=(u&0xff00ff)+(v&0xff00ff)+((u>>8)&0xff00ff)+((v>>8)&0xff00ff);
-            z=(z+0x20002)>>2;
-            a[HALF+t*4*size+(y*2+j)*(p.w/2)+x*2]=z&255;
-            a[HALF+t*4*size+(y*2+j)*(p.w/2)+x*2+1]=z>>16;
-            total+=(z&255)+(z>>16);
+            uint pos=(y*4+j*2)*(p.w/4)+2*x,word=0;
+            [[unroll]] for(uint k=0;k<2;k++){
+                uint u=t==0?src[SRC+pos+k]:a[previous()+pos+k];
+                uint v=t==0?src[SRC+pos+k+p.w/4]:a[previous()+pos+k+p.w/4];
+                uint z=(u&0xff00ff)+(v&0xff00ff)+((u>>8)&0xff00ff)+((v>>8)&0xff00ff);
+                z=(z+0x20002)>>2;
+                word|=((z&255)|((z>>8)&0xff00))<<(16*k);
+                total[k]+=(z&255)+(z>>16);
+            }
+            a[HALF+t*size+(y*2+j)*(p.w/8)+x]=word;
         }
-        a[QUARTER+t*size+id]=(total+2)/4;
+        a[QUARTER+t*size+2*id]=(total.x+2)/4;
+        a[QUARTER+t*size+2*id+1]=(total.y+2)/4;
     }
 }
 shared uint bestCost;
@@ -201,6 +214,7 @@ uint mvPrice(ivec2 v){
     uint bits=uint(4+findMSB(abs(v.x)+1)+findMSB(abs(v.y)+1));
     if(v==seeds[1] || v==seeds[6] || (phase9() && v==seeds[7]))bits=2;
     else if(v==seeds[2] || v==seeds[3])bits=3;
+    if(phase10())return (bits+1)*max(32u,16*src[Ac_Qlookup+qp()]/(qp()<168u?28:20))/16;
     return (bits+1)*max(2u,src[Ac_Qlookup+qp()]/(qualityPlus()?(qp()<168u?28:20):qualityMode()?15:9));
 }
 
@@ -216,9 +230,21 @@ uint diffPair(uint u,uint v){
     uint neg=((~d&0x80008000u)>>15)*65535u;
     return ((d^neg)+(neg&0x10001u))&0x7fff7fffu;
 }
+// Two full-pixel rows of the block, for eight lanes per candidate.
+uint rowPair(uint offset,int n,int j){
+    uint sad=0;
+    if(2*j<n)[[unroll]] for(int i=0;i<16;i+=4)if(i<n){
+        uint r=offset+j*64+i,s=j*8+i/2;
+        sad+=diffPair(refPairs[r],srcPairs[s])+diffPair(refPairs[r+1],srcPairs[s+1])
+            +diffPair(refPairs[r+32],srcPairs[64+s])+diffPair(refPairs[r+33],srcPairs[64+s+1]);
+    }
+    return (sad&65535)+(sad>>16);
+}
 uint dense(uint offset,int n,bool sub,ivec2 f,int part){
     uint sad=0;
-    uint dx=uint(f.x),dy=uint(f.y);
+    // Weights sum to 16: a masked pair times a weight stays below 2^28.
+    uvec2 fr=uvec2(f)&3u;
+    uint c0=(4-fr.x)*(4-fr.y),c1=fr.x*(4-fr.y),c2=(4-fr.x)*fr.y,c3=fr.x*fr.y;
     bool full=qualityPlus();
     // Integer candidates use four lanes, fractional candidates two.
     // Phase 8B evaluates all 256 pixels of the 16x16 block for both passes.
@@ -227,34 +253,27 @@ uint dense(uint offset,int n,bool sub,ivec2 f,int part){
     if(j<n)
     [[unroll]] for(int i=0;i<16;i+=4)if(i<n){
         uint r=offset+j*32+i,s=j*4+i/2;
-        uint pred=refPairs[r];
         if(sub){
-            uint t=(4-dx)*pred+dx*refPairs[r+1];
-            uint b=(4-dx)*refPairs[r+32]+dx*refPairs[r+33];
-            pred=(((4-dy)*t+dy*b+0x80008u)>>4)&0xff00ff;
-        }
-        sad+=diffPair(pred,srcPairs[s]);
-        if(full){
-            if(sub){
-                uint p1=refPairs[r+1];
-                uint t1=(4-dx)*p1+dx*refPairs[r+2];
-                uint b1=(4-dx)*refPairs[r+33]+dx*refPairs[r+34];
-                sad+=diffPair((((4-dy)*t1+dy*b1+0x80008u)>>4)&0xff00ff,srcPairs[s+1]);
-                uint r1=r+32;
-                uint q0=refPairs[r1];
-                uint t2=(4-dx)*q0+dx*refPairs[r1+1];
-                uint b2=(4-dx)*refPairs[r1+32]+dx*refPairs[r1+33];
-                sad+=diffPair((((4-dy)*t2+dy*b2+0x80008u)>>4)&0xff00ff,srcPairs[64+s]);
-                uint q1=refPairs[r1+1];
-                uint t3=(4-dx)*q1+dx*refPairs[r1+2];
-                uint b3=(4-dx)*refPairs[r1+33]+dx*refPairs[r1+34];
-                sad+=diffPair((((4-dy)*t3+dy*b3+0x80008u)>>4)&0xff00ff,srcPairs[64+s+1]);
-            }else{
+            // Both parities of two rows share a 3x3 grid of packed pairs.
+            uint p0=refPairs[r],p1=refPairs[r+1];
+            uint q0=refPairs[r+32],q1=refPairs[r+33];
+            sad+=diffPair(((c0*p0+c1*p1+c2*q0+c3*q1+0x80008u)>>4)&0xff00ff,srcPairs[s]);
+            if(full){
+                uint p2=refPairs[r+2],q2=refPairs[r+34];
+                uint s0=refPairs[r+64],s1=refPairs[r+65],s2=refPairs[r+66];
+                sad+=diffPair(((c0*p1+c1*p2+c2*q1+c3*q2+0x80008u)>>4)&0xff00ff,srcPairs[s+1]);
+                sad+=diffPair(((c0*q0+c1*q1+c2*s0+c3*s1+0x80008u)>>4)&0xff00ff,srcPairs[64+s]);
+                sad+=diffPair(((c0*q1+c1*q2+c2*s1+c3*s2+0x80008u)>>4)&0xff00ff,srcPairs[64+s+1]);
+            }
+        }else{
+            sad+=diffPair(refPairs[r],srcPairs[s]);
+            if(full){
                 sad+=diffPair(refPairs[r+1],srcPairs[s+1]);
                 sad+=diffPair(refPairs[r+32],srcPairs[64+s]);
                 sad+=diffPair(refPairs[r+33],srcPairs[64+s+1]);
             }
-        }else if(!sub)sad+=diffPair(refPairs[r+1],srcPairs[s+1]);
+            else sad+=diffPair(refPairs[r+1],srcPairs[s+1]);
+        }
     }
     }
     return ((sad&65535)+(sad>>16))*(full?1:(sub?4:2));
@@ -357,9 +376,15 @@ void refine(uint id,uint lane){
     ivec2 d=(v+4)>>3;
     score=0;
     if(row<uint(n/2) && fits(xy,n,8*d)){
-        int pos=(xy.y/2+int(row))*int(p.w/2)+xy.x/2;
-        int delta=d.y*int(p.w/2)+d.x;
-        [[unroll]] for(int i=0;i<8;i++)if(i<n/2)score+=uint(abs(int(a[HALF+pos+i])-int(a[HALF+p.w*p.height/4+pos+delta+i])));
+        int pos=(xy.y/2+int(row))*int(p.w/8)+xy.x/8,left=xy.x/2+d.x;
+        uint from=HALF+p.w*p.height/16+uint((xy.y/2+int(row)+d.y)*int(p.w/8)+left/4),s=8*uint(left&3);
+        uint w=a[from],sum=0;
+        [[unroll]] for(int i=0;i<2;i++)if(8*i<n){
+            uint next=a[from+i+1],pred=s==0?w:(w>>s)|(next<<(32-s)),org=a[HALF+pos+i];
+            w=next;
+            sum+=diffPair(pred&0xff00ff,org&0xff00ff)+diffPair((pred>>8)&0xff00ff,(org>>8)&0xff00ff);
+        }
+        score=(sum&65535)+(sum>>16);
     }
     scores[lane]=score*4;
     barrier();
@@ -376,8 +401,8 @@ void refine(uint id,uint lane){
     // seed tested on the half pyramid, including the collocated candidate.
     uint bestSad=bestCost>>6;
     uint step=src[Ac_Qlookup+qp()];
-    bool fast=jevV2!=0 && (p.flags&1048576)!=0;
-    bool cheap=phase9()?(bestSad<uint(n*n)*step/256):(bestSad<uint(n*n)*step/80);
+    bool fast=jevV2!=0 && (featureFlags&1048576)!=0;
+    bool cheap=phase10()?bestSad<uint(n*n)*step/512:phase9()?(bestSad<uint(n*n)*step/256):(bestSad<uint(n*n)*step/80);
     // Only ambiguous matches need the learned gate. Trace records all
     // margins but applies exactly the production decision.
     bool certain=fast && bestSad>(phase9()?2u*step:5u*step);
@@ -470,7 +495,35 @@ void refine(uint id,uint lane){
     barrier();
     int center=132+phase;
     ivec2 best=ivec2(0);
-    for(int step=2;step>0;step/=2){
+    if(qualityPlus()){
+        // Eight neighbours by eight row pairs fill every lane. The centre is
+        // measured once; afterwards it is the winner of the previous pass.
+        scores[lane]=rowPair(uint(center),n,int(lane));
+        if(lane>=8)scores[lane]=0;
+        barrier();
+        uint centre=0;
+        [[unroll]] for(uint i=0;i<8;i++)centre+=scores[i];
+        centre+=mvPrice(seed*4);
+        barrier();
+        for(int step=2;step>0;step/=2){
+            uint other=lane&7,candidate=other+uint(other>3);
+            ivec2 rel=best+(ivec2(candidate%3,candidate/3)-1)*step;
+            v=(seed+rel)*4;
+            bool ok=fits(xy,n,v);
+            scores[lane]=ok?rowPair(uint(center+rel.y*32+rel.x),n,int(lane>>3)):0;
+            if(lane==0)bestCost=centre*64+4;
+            barrier();
+            if(lane<8 && ok){
+                score=mvPrice(v);
+                [[unroll]] for(uint i=0;i<8;i++)score+=scores[lane+8*i];
+                atomicMin(bestCost,score*64+candidate);
+            }
+            barrier();
+            k=bestCost&63;centre=bestCost>>6;
+            barrier();
+            best+=(ivec2(k%3,k/3)-1)*step;
+        }
+    }else for(int step=2;step>0;step/=2){
         uint candidate=lane%9;
         ivec2 rel=best+(ivec2(candidate%3,candidate/3)-1)*step;
         v=(seed+rel)*4;

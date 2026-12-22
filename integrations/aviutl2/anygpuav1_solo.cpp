@@ -34,7 +34,7 @@ constexpr DWORD FOURCC_YUY2 = 0x32595559u; // 'Y','U','Y','2'
 
 struct PluginConfig {
     int gpu = 0;
-    int preset = 0;       // 0=quality(8B), 1=balanced(8A), 2=fast(7B), 3=rule(5)
+    int preset = 0;       // 0=quality(10), 1=balanced(8A), 2=fast(7B), 3=rule(5), 4=phase 9
     int rate_control = 0; // 0=CBR, 1=CQP
     int bitrate_kbps = 8000;
     int qindex = 140;
@@ -53,6 +53,7 @@ const char *presetKey(int p) {
     case 1: return "balanced";
     case 2: return "fast";
     case 3: return "rule";
+    case 4: return "9";
     default: return "quality";
     }
 }
@@ -62,7 +63,8 @@ const wchar_t *presetLabel(int p) {
     case 1: return L"Balanced 8A";
     case 2: return L"Fast 7B";
     case 3: return L"Rule v2";
-    default: return L"Quality 9";
+    case 4: return L"Phase 9";
+    default: return L"Quality 10";
     }
 }
 
@@ -90,7 +92,7 @@ void loadConfig() {
     g_cfg.audio_kbps   = GetPrivateProfileIntW(L"SoloAV1", L"audio_kbps", 192, p.c_str());
 
     g_cfg.gpu = std::max(0, std::min(64, g_cfg.gpu));
-    g_cfg.preset = std::max(0, std::min(3, g_cfg.preset));
+    g_cfg.preset = std::max(0, std::min(4, g_cfg.preset));
     g_cfg.rate_control = std::max(0, std::min(1, g_cfg.rate_control));
     g_cfg.bitrate_kbps = std::max(100, std::min(100000, g_cfg.bitrate_kbps));
     g_cfg.qindex = std::max(20, std::min(255, g_cfg.qindex));
@@ -522,10 +524,11 @@ INT_PTR CALLBACK configDlgProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
         y += 32;
         addLabel(y, L"Preset:");
         HWND cbPre = addCombo(y, IDC_PRESET);
-        SendMessageW(cbPre, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Quality (Phase 9 - Recommended)"));
+        SendMessageW(cbPre, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Quality (Phase 10 - Recommended)"));
         SendMessageW(cbPre, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Balanced (Phase 8A - Faster / iGPU)"));
         SendMessageW(cbPre, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Fast (Phase 7B)"));
         SendMessageW(cbPre, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Legacy Rule v2 (Phase 5)"));
+        SendMessageW(cbPre, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Phase 9"));
         SendMessageW(cbPre, CB_SETCURSEL, st->cfg.preset, 0);
 
         y += 32;

@@ -62,7 +62,7 @@ static av_cold int anygpu_solo_init(AVCodecContext *avctx)
     } else {
         uint32_t pf = solo_preset_flags(ctx->preset);
         if (!pf) {
-            av_log(avctx, AV_LOG_ERROR, "Unknown preset '%s' (use quality, balanced, fast, or rule)\n",
+            av_log(avctx, AV_LOG_ERROR, "Unknown preset '%s' (use quality, 9, 8b, balanced, fast, or rule)\n",
                    ctx->preset ? ctx->preset : "");
             return AVERROR(EINVAL);
         }
@@ -119,9 +119,9 @@ static av_cold int anygpu_solo_init(AVCodecContext *avctx)
 
     solo_get_device_name(ctx->enc, dname, sizeof(dname));
     av_log(avctx, AV_LOG_INFO,
-           "Initialized AnyGPU Solo AV1: %ux%u @ %u/%u fps, dev='%s', mode=%s, kbps=%u, gop=%u, flags=%u\n",
+           "Initialized AnyGPU Solo AV1: %ux%u @ %u/%u fps, dev='%s', mode=%s, %s, kbps=%u, gop=%u, flags=%u\n",
            cfg.width, cfg.height, cfg.fps_num, cfg.fps_den, dname,
-           solo_get_input_mode(ctx->enc), cfg.kbps, cfg.gop, cfg.flags);
+           solo_get_input_mode(ctx->enc), solo_get_acceleration(ctx->enc), cfg.kbps, cfg.gop, cfg.flags);
     return 0;
 }
 
@@ -185,11 +185,11 @@ static av_cold int anygpu_solo_close(AVCodecContext *avctx)
 
 static const AVOption anygpu_solo_options[] = {
     { "gpu",        "Vulkan GPU device index",                          OFFSET(gpu),        AV_OPT_TYPE_INT,    { .i64 = 0 },          0, 64,   VE },
-    { "preset",     "Preset: quality (8B), balanced (8A), fast (7B), rule (5)", OFFSET(preset), AV_OPT_TYPE_STRING, { .str = "quality" }, 0, 0,   VE },
+    { "preset",     "Preset: quality (10), 9, 8b, balanced (8A), fast (7B), rule (5)", OFFSET(preset), AV_OPT_TYPE_STRING, { .str = "quality" }, 0, 0,   VE },
     { "qindex",     "Fixed quantizer index (1..255, used when -b:v 0)", OFFSET(qindex),     AV_OPT_TYPE_INT,    { .i64 = 0 },          0, 255,  VE },
     { "warmup",     "Cold-start GPU warmup frames",                     OFFSET(warmup),     AV_OPT_TYPE_INT,    { .i64 = 0 },          0, 1000, VE },
     { "queue",      "Vulkan queue preference: auto, compute, graphics", OFFSET(queue_mode), AV_OPT_TYPE_STRING, { .str = "auto" },     0, 0,    VE },
-    { "solo_flags", "Explicit Solo flag mask (-1 = use preset)",        OFFSET(solo_flags), AV_OPT_TYPE_INT64,  { .i64 = -1 },        -1, (1LL << 30) - 1, VE },
+    { "solo_flags", "Explicit Solo flag mask (-1 = use preset)",        OFFSET(solo_flags), AV_OPT_TYPE_INT64,  { .i64 = -1 },        -1, UINT32_MAX, VE },
     { "asset_dir",  "Directory containing solo_v2.spv & av1_tables_v2.bin", OFFSET(asset_dir), AV_OPT_TYPE_STRING, { .str = NULL },    0, 0,    VE },
     { NULL }
 };

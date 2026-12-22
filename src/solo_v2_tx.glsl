@@ -1,6 +1,14 @@
 // AV1 EIGHTTAP_REGULAR, even phases of the 16-phase filters. Outer
 // zeros omitted. Four-wide edge chroma uses the short filter.
-shared int tx[(stageID==17 || stageID==19)?1536:stageID==0 || stageID>=13?384:1],prediction[(stageID==17 || stageID==19)?1536:stageID==0 || stageID>=13?384:1];
+// Shared memory limits how many groups run at once, so the prediction is
+// packed to bytes unless compound needs its signed intermediate values.
+const uint TX_WORDS=(stageID==17 || stageID==19)?1536:stageID==0 || stageID>=13?384:1;
+shared int tx[TX_WORDS],prediction[compoundEnable!=0 || TX_WORDS==1?TX_WORDS:TX_WORDS/4];
+int predicted(uint i){return compoundEnable!=0?prediction[i]:(prediction[i>>2]>>(8*(i&3)))&255;}
+uint predictedWord(uint i){
+    if(compoundEnable==0)return uint(prediction[i>>2]);
+    return uint(prediction[i])|(uint(prediction[i+1])<<8)|(uint(prediction[i+2])<<16)|(uint(prediction[i+3])<<24);
+}
 shared uint ends[3],dcPred[3],lastY,prevY;
 uint scanTable(uint n){return n==32?Scan_32x32:n==16?Scan_16x16:n==8?Scan_8x8:Scan_4x4;}
 uint planeBase(uint plane){return plane==0?0:p.w*p.height+(plane-1)*(p.w*p.height/4);}
@@ -23,13 +31,33 @@ uint bilinear(uint addr,uint stride,uint dx,uint dy){
     return (((even+0x200020u)>>6)&mask)|((((odd+0x200020u)>>6)&mask)<<8);
 }
 // Horizontal pass includes the five halo rows needed by the vertical pass.
-// Maximum scratch is 32*37 + 2*16*21 signed intermediate values.
-shared int lines[stageID>=13 && tapFilter!=0?(stageID==17?1856:544):1];
+// Maximum scratch is 32*37 + 2*16*21 signed values, two in each word. The
+// Phase 10 quantizer reuses it, one word per coefficient in scan order.
+const uint LINE_WORDS=stageID>=13 && tapFilter!=0?(stageID==17?928:272):1;
+shared int lines[(featureFlags>>31)!=0?TX_WORDS:LINE_WORDS];
+int lineAt(uint i){return bitfieldExtract(lines[i>>1],int(16*(i&1)),16);}
 uint lineBase(uint pl,uint side){return pl==0?0:side*(side+5)+(pl-1)*(side/2)*(side/2+5);}
 // Pitches include the five halo samples and up to three alignment bytes.
 // Replicate the outermost pixel in words beyond either image edge.
 // Reuse transform memory before the prediction barrier.
-int haloSample(uint i){return (tx[i>>2]>>(8*(i&3)))&255;}
+// Halved taps fit signed bytes: k = 0..3 in x, 4..5 in y.
+uvec2 packedTaps(int phase){
+    uvec2 t=uvec2(0);
+    [[unroll]] for(int k=0;k<4;k++)t.x|=uint((tap(phase,k)>>1)&255)<<(8*k);
+    [[unroll]] for(int k=4;k<6;k++)t.y|=uint((tap(phase,k)>>1)&255)<<(8*k-32);
+    return t;
+}
+int filterSix(uint lo,uint hi,uvec2 taps){
+#ifdef SOLO_DP4A
+    // Bias the pixels to signed bytes. The halved taps sum to 64.
+    return dot4(int(lo^0x80808080u),int(taps.x))+dot4(int((hi&0xffffu)^0x8080u),int(taps.y))+8192;
+#else
+    int sum=0;
+    [[unroll]] for(int k=0;k<4;k++)sum+=int((lo>>(8*k))&255)*bitfieldExtract(int(taps.x),8*k,8);
+    [[unroll]] for(int k=0;k<2;k++)sum+=int((hi>>(8*k))&255)*bitfieldExtract(int(taps.y),8*k,8);
+    return sum;
+#endif
+}
 uint haloBase(uint pl){if(wideTx())return pl==0?0:40*37+(pl-1)*24*21;return pl==0?0:24*21+(pl-1)*16*13;}
 void horizontalMC(uvec2 b,uint side,ivec2 mv,uint lane){
     [[unroll]] for(uint pl=0;pl<3;pl++){
@@ -55,24 +83,33 @@ void horizontalMC(uvec2 b,uint side,ivec2 mv,uint lane){
         uint left=haloBase(pl)+uint(((v.x>>3)-2)&3);
         int coeff=(n==4?8:0)+(v.x&7);
         uint start=(v.y&7)==0?2*n:0,stop=(v.y&7)==0?(n+2)*n:(n+5)*n;
-        for(uint j=start+lane;j<stop;j+=gl_WorkGroupSize.x){
-            uint at=left+(j>>findMSB(n))*pitch+(j&(n-1));
-            int sum=0;
-            if((v.x&7)==0)sum=haloSample(at+2)<<7;
-            else{
-                [[unroll]] for(int k=0;k<6;k++)sum+=tap(coeff,k)*haloSample(at+k);
-            }
-            lines[lineBase(pl,side)+j]=(sum+4)>>3;
+        uvec2 taps=packedTaps(coeff);
+        // Two neighbouring samples need seven bytes, at most three words.
+        for(uint j=start+2*lane;j<stop;j+=2*gl_WorkGroupSize.x){
+            uint at=left+(j>>findMSB(n))*pitch+(j&(n-1)),shift=8*(at&3);
+            uint w0=uint(tx[at>>2]),w1=uint(tx[(at>>2)+1]),w2=uint(tx[(at>>2)+2]);
+            if(shift!=0){w0=(w0>>shift)|(w1<<(32-shift));w1=(w1>>shift)|(w2<<(32-shift));}
+            int even=(filterSix(w0,w1,taps)+2)>>2;
+            int odd=(filterSix((w0>>8)|(w1<<24),w1>>8,taps)+2)>>2;
+            lines[(lineBase(pl,side)+j)>>1]=(even&65535)|(odd<<16);
         }
     }
 }
-int verticalMC(uint pl,uint side,uint i,ivec2 mv){
+// Two horizontally adjacent pixels. Bit 13 biases the products positive.
+ivec2 verticalMC(uint pl,uint side,uint i,ivec2 mv){
     uint n=side>>uint(pl!=0),at=lineBase(pl,side)+i;
     int phase=((pl==0?2:1)*mv.y)&7;
-    if(phase==0)return clamp((lines[at+2*n]+8)>>4,0,255);
-    int coeff=(n==4?8:0)+phase,sum=0;
-    [[unroll]] for(int k=0;k<6;k++)sum+=tap(coeff,k)*lines[at+k*n];
-    return clamp((sum+1024)>>11,0,255);
+    ivec2 sum=ivec2(0);
+    if(phase==0){
+        int word=lines[(at+2*n)>>1];
+        return clamp((ivec2(bitfieldExtract(word,0,16),word>>16)+8)>>4,ivec2(0),ivec2(255));
+    }
+    int coeff=(n==4?8:0)+phase;
+    [[unroll]] for(int k=0;k<6;k++){
+        int word=lines[(at+k*n)>>1];
+        sum+=tap(coeff,k)*ivec2(bitfieldExtract(word,0,16),word>>16);
+    }
+    return clamp((sum+1024)>>11,ivec2(0),ivec2(255));
 }
 // AV1 compound predictors retain four fractional bits after round_0=3,
 // round_1=7. The common offset cancels in the signed representation.
@@ -88,9 +125,9 @@ int compoundPixel(uint pl,uint side,uint i,uint pos,uint w,ivec2 mv){
         return ((8-dy)*t+dy*b+2)>>2;
     }
     uint at=lineBase(pl,side)+i,n=side>>uint(pl!=0);
-    if(dy==0)return lines[at+2*n];
+    if(dy==0)return lineAt(at+2*n);
     int sum=0;
-    [[unroll]] for(int k=0;k<6;k++)sum+=tap(dy,k)*lines[at+k*n];
+    [[unroll]] for(int k=0;k<6;k++)sum+=tap(dy,k)*lineAt(at+k*n);
     return (sum+64)>>7;
 }
 uint reconstructed(uint pos){return (a[current()+pos/4]>>(8*(pos&3)))&255;}
@@ -291,6 +328,140 @@ uint chooseTxType(uvec4 e,uint side,bool isInter,uint mode,uint idx){
     return uint(bottom>(!isInter && mode==1?2:ratio)*top)
          | (uint(right>(!isInter && mode==2?2:ratio)*left)<<1);
 }
+// Frames that later ones predict from for longer keep more detail.
+uint frameScale(){
+    uint pos=p.frame%p.gop;
+    return pos==0?6:pos%16==0?12:16;
+}
+// Tuned on VMAF, PSNR and SSIM together: luma bits cost more at high frequencies,
+// where the loss is least visible, and little for the first few.
+const uint LUMA_EOB_LAMBDA=3,CHROMA_LAMBDA=18;
+uint rdLambda(uint pl,uint rank){return pl!=0?CHROMA_LAMBDA:rank<6?2:rank<24?7:rank<96?15:28;}
+// Phase 10 rate-distortion quantizer. Every step is data parallel:
+//  1. provisional magnitudes give each coefficient the AV1 neighbourhood
+//     context it would be coded with;
+//  2. a coefficient survives if its distortion gain pays for its bits in that
+//     context, including what a nonzero adds to its neighbours' contexts;
+//  3. a segmented prefix sum over scan order picks the best end of block.
+// Gains are in 1/64 of a squared quantizer step, rates in 1/16 bit.
+// Provisional magnitudes sit in the low bits of tx, and scan-ordered scores
+// replace the consumed interpolation lines, to keep shared memory small.
+shared int chunkSum[96],groupSum[12];
+shared uint bestEnd[3],lastRank[3];
+// Rate of a zero / extra rate of the first nonzero magnitude and sign, by
+// position class (DC, x+y==1, x+y<4, rest) and neighbourhood magnitude 0..4.
+uint zeroRate(uint cls,uint mag){
+    uint v=cls==0?0x20202020u:cls==1?0x2a201307u:cls==2?0x251b0f04u:0x1e140a01u;
+    return mag<4?(v>>(8*mag))&255u:(cls==0?32u:cls==1?55u:cls==2?48u:41u);
+}
+uint firstRate(uint cls,uint mag){
+    uint v=cls==0?0x0d0d0d0du:cls==1?0x030c1229u:cls==2?0x0409173au:0x070f214fu;
+    return mag<4?(v>>(8*mag))&255u:(cls==0?13u:cls==1?2u:cls==2?2u:3u);
+}
+uint positionClass(uint x,uint y){return x+y==0?0u:x+y==1?1u:x+y<4?2u:3u;}
+uint inverseScan(uint dim){return dim==32?Inv_Scan_32x32:dim==16?Inv_Scan_16x16:dim==8?Inv_Scan_8x8:Inv_Scan_4x4;}
+void quantize10(uint idx,uint side,uint lane,bool isInter){
+    uint area=side*side,m=area/64,scale=frameScale();
+    int dc=int(src[Dc_Qlookup+qp()]),ac=int(src[Ac_Qlookup+qp()]);
+    if(lane<3){bestEnd[lane]=0;ends[lane]=0;lastRank[lane]=0;}
+    barrier();
+    for(uint j=lane;j<area*3/2;j+=gl_WorkGroupSize.x){
+        uint pl=j<area?0:1+uint(j>=area+area/4),dim=pl==0?side:side/2,pos=j&(dim*dim-1);
+        int v=abs(tx[j])*(dim==32?128:64),step=pos==0?dc:ac;
+        if(v>=32*step){
+            uint rank=src[inverseScan(dim)+pos];
+            if(rank<(dim==32?(isInter?384u:640u):1024u))atomicMax(lastRank[pl],rank+1);
+        }
+        tx[j]=(tx[j]<<2)|(int(v>=42*step)+int(v>=106*step)+int(v>=170*step));
+    }
+    barrier();
+    // Most static blocks quantize to nothing. No reader looks past the EOB.
+    if((lastRank[0]|lastRank[1]|lastRank[2])==0)return;
+    // Reciprocals replace a division per coefficient. |value| <= 2^16.
+    uvec2 shift=uvec2(findMSB(uint(dc)),findMSB(uint(ac)))+10;
+    uvec2 inverse=uvec2(64u<<shift.x,64u<<shift.y)/uvec2(dc,ac);
+    // Scan order stops at the last coefficient that can survive.
+    for(uint pl=0;pl<3;pl++){
+        uint dim=pl==0?side:side/2,base=pl==0?0:area+(pl-1)*(area/4);
+        for(uint rank=lane;rank<lastRank[pl];rank+=gl_WorkGroupSize.x){
+            uint pos=src[scanTable(dim)+rank],x=pos&(dim-1),y=pos>>findMSB(dim),j=base+pos;
+            int sum=0;
+            if(x+1<dim)sum+=tx[j+1]&3;
+            if(y+1<dim)sum+=tx[j+dim]&3;
+            if(x+1<dim && y+1<dim)sum+=tx[j+dim+1]&3;
+            if(x+2<dim)sum+=tx[j+2]&3;
+            if(y+2<dim)sum+=tx[j+2*dim]&3;
+            uint mag=min(4u,uint(sum+1)/2),cls=positionClass(x,y);
+            uint value=uint(abs(tx[j]>>2))*(dim==32?2:1);
+            uint v=(value*(pos==0?inverse.x:inverse.y))>>(pos==0?shift.x:shift.y);
+            uint lambda=rdLambda(pl,rank)*scale;
+            uint r=(v+32)>>6;
+            uint rate=zeroRate(cls,mag);
+            int gain=0;
+            if(r!=0){
+                uint first=firstRate(cls,mag)+4*(4-mag);
+                // Larger levels saturate the clamped score below.
+                gain=r>7?4096:int(2*v*r)-int(64*r*r);
+                if(r==1 && gain*256<int(lambda*first)){r=0;gain=0;}
+                else rate+=first+(r<2?0:16*(1+findMSB(r)));
+            }
+            int score=clamp(gain-int(lambda*rate)/256,-1024,3071);
+            lines[base+rank]=int((uint(score+1024)<<20)|(uint(tx[j]<0)<<19)|min(r,(1u<<19)-1));
+        }
+    }
+    barrier();
+    for(uint c=lane;c<96;c+=gl_WorkGroupSize.x){
+        uint pl=c<64?0:c<80?1:2,first=(c-(pl==0?0:pl==1?64:80))*m;
+        int sum=0;
+        for(uint i=0;i<m && first+i<lastRank[pl];i++)sum+=int(uint(lines[c*m+i])>>20)-1024;
+        chunkSum[c]=sum;
+    }
+    barrier();
+    if(lane<12){
+        int sum=chunkSum[8*lane];
+        [[unroll]] for(uint i=1;i<8;i++){sum+=chunkSum[8*lane+i];chunkSum[8*lane+i]=sum;}
+    }
+    barrier();
+    if(lane<3){
+        uint g=lane==0?0:6+2*lane,n=lane==0?8:2;
+        int sum=0;
+        for(uint i=0;i<n;i++){groupSum[g+i]=sum;sum+=chunkSum[8*(g+i)+7];}
+    }
+    barrier();
+    for(uint c=lane;c<96;c+=gl_WorkGroupSize.x){
+        uint pl=c<64?0:c<80?1:2,first=(c-(pl==0?0:pl==1?64:80))*m,best=0;
+        int sum=groupSum[c/8]+((c&7)!=0?chunkSum[c-1]:0);
+        uint lambda=(pl==0?LUMA_EOB_LAMBDA:CHROMA_LAMBDA)*scale;
+        for(uint i=0;i<m && first+i<lastRank[pl];i++){
+            uint word=uint(lines[c*m+i]);
+            sum+=int(word>>20)-1024;
+            if((word&0x7ffffu)==0)continue;
+            uint k=first+i+1;
+            int score=sum-int(lambda*(2+findMSB(k)))/16;
+            if(score>0)best=max(best,(uint(score)<<10)|(k-1));
+        }
+        if(best!=0)atomicMax(bestEnd[pl],best+1);
+    }
+    barrier();
+    if(lane<3)ends[lane]=bestEnd[lane]==0?0:((bestEnd[lane]-1)&1023)+1;
+    for(uint j=lane;j<area*3/2;j+=gl_WorkGroupSize.x)tx[j]=0;
+    barrier();
+    for(uint pl=0;pl<3;pl++){
+        uint dim=pl==0?side:side/2,base=pl==0?0:area+(pl-1)*(area/4);
+        for(uint rank=lane;rank<ends[pl];rank+=gl_WorkGroupSize.x){
+            int word=lines[base+rank],level=word&0x7ffff;
+            tx[base+src[scanTable(dim)+rank]]=(word&0x80000)!=0?-level:level;
+        }
+    }
+    barrier();
+    for(uint j=lane;j<area*3/2;j+=gl_WorkGroupSize.x){
+        uint dim=j<area?side:side/2,pos=j&(dim*dim-1);
+        int level=tx[j];
+        a[COEFF+idx*96+j]=uint(level);
+        if(level!=0)tx[j]=clamp(sign(level)*((abs(level)*(pos==0?dc:ac))>>int(dim==32)),-32768,32767);
+    }
+    barrier();
+}
 void transform(uint id,uint lane){
     uvec2 b;
     bool isInter=stageID>=13 && stageID!=19;
@@ -364,18 +535,24 @@ void transform(uint id,uint lane){
             uint addr=pos+uint((v.y>>3)*int(w)+(v.x>>3));
             pred=bilinear(addr,w,uint(v.x&7),uint(v.y&7));
         }
-        uint sumSq=0;
+        if(planeTaps && !pair){
+            ivec2 x=verticalMC(pl,side,i,mv),y=verticalMC(pl,side,i+2,mv);
+            pred=uint(x.x|(x.y<<8)|(y.x<<16)|(y.y<<24));
+        }
+        uint sumSq=0,packedPred=0;
         [[unroll]] for(uint k=0;k<4;k++){
             int px=pair?clamp((prediction[j+k]+compoundPixel(pl,side,i+k,pos+k,w,mv)+16)>>5,0,255):
-                   planeTaps?verticalMC(pl,side,i+k,mv):int((pred>>(8*k))&255);
+                   int((pred>>(8*k))&255);
             if(!isInter)px=pl==0?predictY(chosen,side,i+k):qualityPlus()?predictUV(uvChosen,pl,n,i+k):int(dcPred[pl]);
             if((multiTx==1 || (multiTx==2 && !isInter)) && !wideTx() && pl==0){
                 int r=int((pixels>>(8*k))&255)-px;
                 sumSq+=uint(r*r);
             }
-            prediction[j+k]=px;
+            if(compoundEnable!=0)prediction[j+k]=px;
+            else packedPred|=uint(px)<<(8*k);
             tx[j+k]=(int((pixels>>(8*k))&255)-px)*4;
         }
+        if(compoundEnable==0)prediction[j>>2]=int(packedPred);
         if((multiTx==1 || (multiTx==2 && !isInter)) && !wideTx() && pl==0)
             atomicAdd(energy[uint((i&(side-1))>=side/2)+2*uint(i>=area/2)],sumSq);
     }
@@ -402,6 +579,10 @@ void transform(uint id,uint lane){
     bool trim=qualityMode() && (side==16 || (phase9() && side==32));
     uint q=aq()?uint(int(qp())+4*qOffset(idx/64)):qp();
     int dc=int(src[Dc_Qlookup+q]),ac=int(src[Ac_Qlookup+q]);
+    if(phase10()){
+        quantize10(idx,side,lane,isInter);
+    }
+    else{
     for(uint j=lane+(pass==1?area:0);j<(serial && pass==0?area:area*3/2);j+=gl_WorkGroupSize.x){
         uint pl=j<area?0:1+uint(j>=area+area/4),dim=pl==0?side:side/2;
         uint pos=j&(dim*dim-1),rank=src[(dim==32?Inv_Scan_32x32:dim==16?Inv_Scan_16x16:dim==8?Inv_Scan_8x8:Inv_Scan_4x4)+pos];
@@ -459,6 +640,7 @@ void transform(uint id,uint lane){
         barrier();
     }
     }
+    }
     uint kind=plane==0?txKind:isInter?(ends[0]!=0?txKind:0):(qualityPlus()?uvTxKind(uvChosen):0u);
     if(multiTx!=0 && lane==0)a[TX_TYPE+idx]=ends[0]==0?0:txKind;
     bool residual=(ends[0]|ends[1]|ends[2])!=0;
@@ -473,7 +655,7 @@ void transform(uint id,uint lane){
         uvec2 xy=b*(8>>uv)+uvec2(i&(dim-1),i>>findMSB(dim));
         uint pos=(planeBase(pl)+xy.y*(p.w>>uv)+xy.x)/4;
         uint word=uint(tx[j])|(uint(tx[j+1])<<8)|(uint(tx[j+2])<<16)|(uint(tx[j+3])<<24);
-        if(!residual)word=uint(prediction[j])|(uint(prediction[j+1])<<8)|(uint(prediction[j+2])<<16)|(uint(prediction[j+3])<<24);
+        if(!residual)word=predictedWord(j);
         // Teacher measures actual reconstructed YUV SSE and an explicit
         // length estimate for each quantized coefficient and leaf header.
         if(teacher() && (stageID==17 || stageID==18 || (stageID==13 && p.stage==1))){
