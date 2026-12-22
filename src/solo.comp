@@ -1,0 +1,794 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "av1_tables.glsl"
+// Standalone 8-bit 4:2:0 AV1, 64x64 uniform tiles. No CPU symbol tape.
+// Q15 byte normalization follows av1gpu/entenc.h. See docs/solo-notices.md.
+layout(local_size_x=64) in;
+layout(constant_id=0) const uint stageID=0;
+layout(constant_id=1) const uint tapFilter=0;
+layout(constant_id=2) const uint cacheCDF=0;
+layout(set=0,binding=0,std430) buffer Transport { uint h[]; };
+layout(set=0,binding=1,std430) buffer Device { uint a[]; };
+layout(set=0,binding=2,std430) readonly buffer InputData { uint src[]; };
+layout(push_constant) uniform Args { uint w,height,frame,count,stage,q,limit,trace,gop,lanes,zone,flags,kbps; } p;
+const uint SRC=32768,OUT=840000,RECON=1500000;
+// Each tile reserves 64 blocks with 511 tokens each, even for noisy Q20 inputs.
+// DATA holds four bytes per word. Keep the old 15872-byte tile limit.
+const uint STRIDE=46080,DATA=42112,TAPE=4352,SLOT=512;
+const uint TILE_BYTES=(STRIDE-DATA)*4;
+const uint REF=STRIDE*512,PLANE=1920*1088*3/8;
+bool inter(){return p.frame%p.gop!=0;}
+// Commands and lists live after the two full-resolution reference surfaces.
+const uint CTRL=REF+2*PLANE, JOBS=CTRL+64u, STAT=817000u;
+uint qp(){return p.kbps==0?p.q:a[CTRL+4];}
+uint deadzone(){
+    if(p.kbps==0 || !inter() || qp()<255)return p.zone;
+    int budget=int((p.kbps*1000+240)/480);
+    return min(128u,p.zone+uint(clamp(int(a[CTRL+6])/budget,0,24)));
+}
+const uint STATUS=CTRL+20, LENGTHS=JOBS+512, STARTS=LENGTHS+512;
+void beginFrame(){
+    a[STATUS]=0;
+    a[CTRL]=0;a[CTRL+1]=1;a[CTRL+2]=1;
+    if(p.frame==0){a[CTRL+5]=p.q;a[CTRL+6]=0;}
+    a[CTRL+4]=inter()?a[CTRL+5]:min(a[CTRL+5],p.q);
+    for(uint i=0;i<12;i++)a[CTRL+8+i]=0;
+}
+void finishFrame(uint bytes){
+    a[CTRL+15]=deadzone();
+    h[STAT]=qp();h[STAT+1]=a[CTRL];
+    for(uint i=0;i<12;i++)h[STAT+2+i]=a[CTRL+8+i];
+    if(p.kbps==0)return;
+    int budget=int((p.kbps*1000+240)/480);
+    int error=int(bytes)-budget;
+    int debt=clamp(int(a[CTRL+6])+error,-30*budget,30*budget);
+    a[CTRL+6]=uint(debt);
+    int adj=clamp((error*10+debt)/budget,-8,14);
+    if(!inter())adj=0;
+    a[CTRL+5]=uint(clamp(int(a[CTRL+5])+adj,48,255));
+}
+
+uint base,low,rng,len;
+int cnt;
+// Keep a big-endian partial word in a register. A ninth bit carries
+// into the preceding bytes. Only a carry across a word boundary needs
+// to touch already emitted words (and then only through a run of FFs).
+uint partial;
+uint swapBytes(uint v){
+    v=((v&0xff00ffu)<<8)|((v>>8)&0xff00ffu);
+    return (v<<16)|(v>>16);
+}
+void emit(uint v){
+    if(len>=TILE_BYTES){atomicOr(a[STATUS],1);return;}
+    uint n=len&3,at=base+DATA+(len>>2);
+    if(v>=256 && partial==(1u<<(8*n))-1u){
+        for(uint j=at;;){
+            if(j==base+DATA){atomicOr(a[STATUS],2);break;}
+            uint value=swapBytes(a[--j])+1;
+            a[j]=swapBytes(value);
+            if(value!=0)break;
+        }
+        partial=0;v&=255;
+    }
+    partial=(partial<<8)+v;
+    if(n==3){a[at]=swapBytes(partial);partial=0;}
+    ++len;
+}
+// Each 8x8 block builds its own sequence of Q15 interval pairs in VRAM.
+// Only the range state and carry chain have to run in tile order.
+uint tape,usedSymbols;
+void token(uint word){
+    if(usedSymbols<SLOT-1)a[tape+1+usedSymbols++]=word;
+    else atomicOr(a[STATUS],16);
+}
+void code(uint fl,uint fh,uint tail){
+    token((fl>>6)|((fh>>6)<<10)|(tail<<20));
+}
+void binary(uint prob0,uint bit){
+    if(bit==0)code(32768,32768-prob0,1);
+    else code(32768-prob0,0,0);
+}
+void consume(uint word){
+    uint fl=(word&1023)<<6,fh=((word>>10)&1023)<<6,tail=word>>20;
+    uint scale=rng>>8;
+    uint upper=fl==32768?rng:((scale*(fl>>6))>>1)+4*(tail+1);
+    uint lower=((scale*(fh>>6))>>1)+4*tail;
+    low+=rng-upper;
+    rng=upper-lower;
+    int shift=15-findMSB(rng);
+    if(cnt+shift>=0){
+        cnt+=16;
+        if(cnt+shift>=24){
+            emit(low>>cnt);low&=(1u<<cnt)-1;cnt-=8;
+        }
+        emit(low>>cnt);low&=(1u<<cnt)-1;cnt-=24;
+    }
+    low<<=shift;rng<<=shift;cnt+=shift;
+}
+const uint CDF=37120, COUNTS=CDF+640;
+bool adapt(){return inter() && (p.flags&4)!=0;}
+uint qctx();
+uint cdfSlot(uint at){
+    uint q=qctx();
+    if(at>=Inter)return SlotInter+(at-Inter)/3;
+    if(at>=Eob_Extra)return Slot17331+(at-Eob_Extra-q*270)/3;
+    if(at>=Coeff_Base)return Slot8931+((at-Coeff_Base-q*2100)/5)*2;
+    if(at>=Coeff_Br)return Slot2656+((at-Coeff_Br-q*1050)/5)*2;
+    if(at>=Coeff_Base_Eob)return Slot2016+(at-Coeff_Base_Eob-q*160)/2;
+    if(at>=Dc_Sign)return Slot1944+(at-Dc_Sign-q*18)/3;
+    if(at>=Eob_Pt_64)return Slot1816+(at-Eob_Pt_64-q*32)/2;
+    if(at>=Eob_Pt_16)return Slot1720+(at-Eob_Pt_16-q*24)/2;
+    if(at>=Txb_Skip)return Slot940+(at-Txb_Skip-q*195)/3;
+    if(at>=Skip)return Slot697+(at-Skip)/3;
+    if(at>=Partition_W16)return Slot565+((at-Partition_W16)/11)*5;
+    return Slot545;
+}
+// A single range lane can keep its entire packed state in shared
+// memory. With multiple tiles per group use the device-resident state.
+shared uint localCDF[stageID==3 && cacheCDF!=0?InitSize:1];
+uint loadCDF(uint i){return cacheCDF!=0?localCDF[i]:a[i];}
+void storeCDF(uint i,uint v){
+    if(cacheCDF!=0)localCDF[i]=v;
+    else a[i]=v;
+}
+uint threshold(uint pos,uint i){return (loadCDF(pos+i/2)>>(16*(i&1)))&65535;}
+uint adjust(uint v,uint i,uint s,uint rate){
+    return i<s?v-(v>>rate):v+((32768-v)>>rate);
+}
+uint updateCDF(uint word){
+    uint pos=(cacheCDF!=0?0:base+CDF)+(word&65535u),s=(word>>16)&15,n=(word>>20)&31;
+    if(n==0){
+        uint p0=threshold(pos,4)-threshold(pos,1)+threshold(pos,7)-threshold(pos,5)+32768-threshold(pos,8);
+        return p0>>6;
+    }
+    uint first=loadCDF(pos),v=first&65535;
+    if(n==2){
+        uint count=first>>16;
+        storeCDF(pos,adjust(v,0,s,4+(count>>4))|(min(32u,count+1)<<16));
+        return s==0?512u|(((32768-v)>>6)<<10)|(1u<<20):(32768-v)>>6;
+    }
+    if(n<=4){
+        uint second=loadCDF(pos+1),mid=first>>16,last=n==3?32768:second&65535;
+        uint count=n==3?second&65535:second>>16;
+        uint rate=4+(count>>4)+uint(n==4);
+        uint fl=s==0?32768:32768-(s==1?v:s==2?mid:last);
+        uint fh=32768-(s==0?v:s==1?mid:s==2?last:32768);
+        storeCDF(pos,adjust(v,0,s,rate)|(adjust(mid,1,s,rate)<<16));
+        uint next=min(32u,count+1);
+        storeCDF(pos+1,n==3?next:adjust(last,2,s,rate)|(next<<16));
+        return (fl>>6)|((fh>>6)<<10)|((n-1-s)<<20);
+    }
+    uint fl=s==0?32768:32768-threshold(pos,s-1),fh=s==n-1?0:32768-threshold(pos,s);
+    uint count=threshold(pos,n-1),rate=4+(count>>4)+uint(n>3);
+    for(uint i=0;i<n;i+=2){
+        uint pair=loadCDF(pos+i/2);
+        uint lo=i==n-1?min(32u,count+1):adjust(pair&65535,i,s,rate);
+        uint hi=i+1>=n-1?min(32u,count+1):adjust(pair>>16,i+1,s,rate);
+        storeCDF(pos+i/2,lo|(hi<<16));
+    }
+    return (fl>>6)|((fh>>6)<<10)|((n-1-s)<<20);
+}
+void sym(uint at,uint s,uint n){
+    if(adapt()){token(0x40000000u|cdfSlot(at)|(s<<16)|(n<<20));return;}
+    code(s==0?32768u:32768u-src[at+s-1],32768u-src[at+s],n-1-s);
+}
+void bit1(uint b){code(b==0?32768:16384,b==0?16384:0,1-b);}
+void finish(){
+    uint end=((low+16383u)&~16383u)|16384u;
+    for(int bits=cnt+10;bits>0;bits-=8){
+        emit(end>>(cnt+16));end&=(1u<<(cnt+16))-1;cnt-=8;
+    }
+    if((len&3)!=0)a[base+DATA+len/4]=swapBytes(partial<<((4-len%4)*8));
+    if(len==0)atomicOr(a[STATUS],6);
+    a[LENGTHS+base/STRIDE]=len;
+}
+uint meanSample(uint plane,uint x,uint y){
+    uint w=p.w>>uint(plane>0),n=plane==0?8:4;
+    uint ofs=plane==0?0:p.w*p.height+(plane-1)*p.w*p.height/4;
+    uint pos=SRC+(ofs+y*n*w+x*n)/4;
+    uint sum=0;
+    for(uint r=0;r<n;r++)for(uint c=0;c<n/4;c++){
+        uint d=src[pos+r*(w/4)+c];
+        sum+=(d&255)+((d>>8)&255)+((d>>16)&255)+(d>>24);
+    }
+    return sum;
+}
+uint qctx(){return qp()<=20?0:qp()<=60?1:qp()<=120?2:3;}
+void chromaDC(int dc,int top,int left){
+    uint q=qctx(),type=1,sz=0;
+    uint ctx=7+uint(top!=0)+uint(left!=0);
+    sym(Txb_Skip+((q*5+sz)*13+ctx)*3,uint(dc==0),2);
+    if(dc==0)return;
+    sym(Eob_Pt_16+q*24+12,0,5);
+    uint mag=uint(abs(dc));
+    uint group=(q*5+sz)*2+type;
+    sym(Coeff_Base_Eob+group*16,min(mag,3u)-1,3);
+    for(uint i=3;i<=min(mag,14u);i+=3)
+        sym(Coeff_Br+group*105,min(mag-i,3u),4);
+    int d=top+left;
+    sym(Dc_Sign+((q*2+type)*3+(d<0?1:d>0?2:0))*3,uint(dc<0),2);
+    if(mag>=15)token(0x80000000u|(mag-14));
+}
+uint prob(uint off,uint i){return src[off+i]-src[off+i-1];}
+void edgeSplit(uint off){
+    if(adapt()){token(0x40000000u|cdfSlot(off));return;}
+    code(prob(off,2)+prob(off,3)+prob(off,4)+prob(off,6)+prob(off,7)+prob(off,9),0,0);
+}
+// Every group transforms one Y block. DCT basis in Q8, scaled so a
+// constant sample maps to 64 times the sample at coefficient zero.
+shared int m[stageID==0?(tapFilter!=0?248:128):stageID==1 || stageID==4?512:1];
+shared uint endPos;
+shared uint borders[stageID==1 || stageID==4?64:1],chroma[stageID==1?128:1];
+shared uint records[stageID==1 || stageID==4?64:1];
+uint coeffAt(uint tileID,uint block){return tileID*STRIDE+256+block*64;}
+ivec4 basis(uint k){
+    return ivec4(COS[k*4],COS[k*4+1],COS[k*4+2],COS[k*4+3]);
+}
+int dct8(uint start,uint step,uint k){
+    int parity=(k&1)==0?1:-1;
+    ivec4 left=ivec4(m[start],m[start+step],m[start+2*step],m[start+3*step]);
+    ivec4 right=ivec4(m[start+7*step],m[start+6*step],m[start+5*step],m[start+4*step]);
+    ivec4 v=(left+parity*right)*basis(k);
+    return v.x+v.y+v.z+v.w;
+}
+int roundDiv(int x,int q){return sign(x)*((abs(x)+q/2)/q);}
+int quantDC(int x,int q){return inter() && abs(x)*64<int(deadzone())*q?0:roundDiv(x,q);}
+// Last and current I420 planes occupy the unused tail of device memory.
+// Odd luma translations use the signaled bilinear chroma filter.
+uint previous(){return REF+PLANE*(1-(p.frame&1));}
+void savePixels(uint offset,uint pixels){
+    a[REF+PLANE*(p.frame&1)+offset]=pixels;
+    if(p.trace!=0)h[RECON+offset]=pixels;
+}
+uint refWord(uint address){
+    uint i=previous()+address/4,s=8*(address%4);
+    return s==0?a[i]:((a[i]>>s)|(a[i+1]<<(32-s)));
+}
+ivec2 motion(uint tileID){
+    uint packed=a[tileID*STRIDE+2];
+    return ivec2(int(packed<<16)>>16,int(packed)>>16);
+}
+shared uint costs[stageID>=6?64:1];
+uint scoreAt(uint tileID,int dx,int dy){
+    int x=int(tileID%(p.w/64))*64,y=int(tileID/(p.w/64))*64;
+    int rows=min(64,int(p.height)-y);
+    if(x+dx<0 || x+64+dx>int(p.w) || y+dy<0 || y+rows+dy>int(p.height))return 1000000;
+    uint sad=(dx==0 && dy==0)?0:24;
+    for(int j=3;j<rows;j+=8)for(int i=3;i<64;i+=8){
+        int pos=(y+j)*int(p.w)+x+i;
+        int ref=pos+dy*int(p.w)+dx;
+        int src=int((src[SRC+pos/4]>>24)&255);
+        sad+=uint(abs(src-int((a[previous()+ref/4]>>((ref%4)*8))&255)));
+    }
+    return sad;
+}
+uint packMV(int dx,int dy){return (uint(dx)&65535u)|(uint(dy)<<16);}
+void search(uint tileID,uint lane){
+    uint b=tileID*STRIDE;
+    if(!inter()){if(lane==0){a[b+2]=0;a[b+3]=0;}return;}
+    int stride=(p.flags&1)!=0?4:2;
+    int dx=(int(lane%7)-3)*stride,dy=(int(lane/7)-3)*stride;
+    uint score=lane<49?scoreAt(tileID,dx,dy):1000000;
+    costs[lane]=(score<<6)|lane;
+    barrier();
+    if(lane==0){
+        uint best=0xffffffffu,second=best;
+        for(uint i=0;i<49;i++){
+            uint v=costs[i];second=min(second,max(best,v));best=min(best,v);
+        }
+        int k=int(best&63);
+        int x=(k%7-3)*stride,y=(k/7-3)*stride;
+        a[b+2]=packMV(x,y);
+        uint gap=(second>>6)-(best>>6),sad=best>>6,zero=costs[24]>>6;
+        bool expand=(p.flags&1)!=0;
+        if(expand && (p.flags&64)!=0)expand=sad>96 || gap<12;
+        if((p.flags&24)!=0){
+            int value=routeBias+routeW[0]*int(min(sad,4096u))+routeW[1]*int(min(gap,2048u))+
+                routeW[2]*int(min(zero,4096u))+routeW[3]*int(k==24)*1024+
+                routeW[4]*int(abs(x)==12 || abs(y)==12)*1024;
+            bool vote=value>=routeThreshold || sad>2500 || gap<12;
+            if(vote)atomicAdd(a[CTRL+8],1);
+            if((p.flags&16)!=0)expand=vote || (tileID+p.frame)%64==0;
+            if(p.trace!=0){
+                uint z=STAT+64+tileID*6;
+                h[z]=sad;h[z+1]=gap;h[z+2]=zero;h[z+3]=uint(k);h[z+4]=uint(value);h[z+5]=uint(vote);
+            }
+        }
+        if(!expand && (p.flags&256)!=0)a[b+2]=packMV(4*x,4*y);
+        a[b+196]=uint(expand);
+        a[b+3]=sad|(uint(expand)<<31);
+        if(expand){
+            uint slot=atomicAdd(a[CTRL],1);
+            if(slot>=p.count)atomicOr(a[STATUS],32);
+            else a[JOBS+slot]=tileID;
+        }
+    }
+}
+void refine(uint group,uint lane){
+    uint tileID=(p.flags&32)!=0?a[JOBS+group]:group;
+    uint b=tileID*STRIDE;
+    if((a[b+3]>>31)==0)return;
+    ivec2 mv=motion(tileID);
+    int x=mv.x+2*(int(lane%3)-1),y=mv.y+2*(int(lane/3)-1);
+    bool fineGrid=(p.flags&128)!=0;
+    if(fineGrid){x=mv.x+int(lane%7)-3;y=mv.y+int(lane/7)-3;}
+    if(lane<(fineGrid?49:9))costs[lane]=(scoreAt(tileID,x,y)<<6)|lane;
+    barrier();
+    if(lane==0){
+        uint best=costs[0];
+        for(uint j=1;j<(fineGrid?49:9);j++)best=min(best,costs[j]);
+        int k=int(best&63);
+        a[b+2]=fineGrid?packMV(mv.x+k%7-3,mv.y+k/7-3):packMV(mv.x+2*(k%3-1),mv.y+2*(k/3-1));
+        a[b+3]=best>>6;
+        atomicAdd(a[CTRL+9],1);
+    }
+}
+
+#include "solo_fraction.glsl"
+ivec2 motionQ(uint id){return motion(id)*((p.flags&256)!=0?1:4);}
+#include "solo_regular.glsl"
+void transform(uint id,uint lane){
+    uint tileID=id/64,block=id%64;
+    uint x=tileID%(p.w/64)*8+block%8,y=tileID/(p.w/64)*8+block/8;
+    if(y>=p.height/8)return;
+    uint c=lane%8,r=lane/8;
+    ivec2 mv=motionQ(tileID);
+    uint pred=0x80808080u;
+    if(regular())prediction(tileID,block,lane,x,y,mv,pred);
+    if(lane<16){
+        uint offset=((y*8+(lane>>1))*p.w+x*8)/4+(lane&1);
+        uint pixels=src[SRC+offset];
+        if(inter()){
+            if(!regular()){
+                uint ref=offset*4+uint((mv.y>>2)*int(p.w)+(mv.x>>2));
+                pred=bilinear(ref,p.w,uint(mv.x&3)*2,uint(mv.y&3)*2);
+            }
+            a[tileID*STRIDE+40000+block*16+lane]=pred;
+        }
+        for(uint j=0;j<4;j++)
+            m[4*lane+j]=int((pixels>>(8*j))&255)-int((pred>>(8*j))&255);
+    }
+    if(lane==0)endPos=0;
+    barrier();
+    // Keep the horizontal results separate until every lane has read its row.
+    m[64+lane]=dct8(r*8,1,c);
+    barrier();
+    int coef=dct8(64+c,8,r);
+    int ac=int(src[Ac_Qlookup+qp()]);
+    int level=roundDiv(coef,65536*ac);
+    uint rank=RANK[lane];
+    if(rank>=p.limit || abs(coef)<int(deadzone())*1024*ac)level=0;
+    a[coeffAt(tileID,block)+lane]=uint(lane==0?coef/65536+(inter()?0:8192):level);
+    if(lane!=0 && level!=0)atomicMax(endPos,rank);
+    barrier();
+    if(lane==0)a[tileID*STRIDE+4+block]=endPos;
+    if(lane<2)a[tileID*STRIDE+4+(1+lane)*64+block]=meanSample(1+lane,x,y);
+}
+int sat(int x){return clamp(x,-32768,32767);}
+int rot(int x){return (x+2048)>>12;}
+void inverse(uint off){
+    int p0=m[off],p1=m[off+1],p2=m[off+2],p3=m[off+3];
+    int p4=m[off+4],p5=m[off+5],p6=m[off+6],p7=m[off+7];
+    int v0=rot(2896*(p0+p4)),v1=rot(2896*(p0-p4));
+    int v2=rot(1567*p2-3784*p6),v3=rot(3784*p2+1567*p6);
+    int v4=rot(799*p1-4017*p7),v5=rot(3406*p5-2276*p3);
+    int v6=rot(2276*p5+3406*p3),v7=rot(4017*p1+799*p7);
+    int b0=sat(v0+v3),b1=sat(v1+v2),b2=sat(v1-v2),b3=sat(v0-v3);
+    int b4=sat(v4+v5),b7=sat(v6+v7);
+    int t=sat(v4-v5),u=sat(v7-v6);
+    int b5=rot((u-t)*2896),b6=rot((u+t)*2896);
+    m[off]=sat(b0+b7);m[off+1]=sat(b1+b6);m[off+2]=sat(b2+b5);m[off+3]=sat(b3+b4);
+    m[off+4]=sat(b3-b4);m[off+5]=sat(b2-b5);m[off+6]=sat(b1-b6);m[off+7]=sat(b0-b7);
+}
+// 8 columns, each with 8 lanes. Each diagonal sees only the preceding
+// diagonal's final, clipped bottom-row and right-column sample sums.
+// P tiles have no spatial prediction dependencies. Each row gets a
+// separate group. Key tiles still advance by diagonal within one group.
+void reconstruct(uint id,uint lane){
+    uint row=id%8,tileID=id/8;
+    if(!inter() && row!=0)return;
+    uint x=lane/8,i=lane%8;
+    uint rows=min(8u,p.height/8-tileID/(p.w/64)*8);
+    int q=int(src[Dc_Qlookup+qp()]),ac=int(src[Ac_Qlookup+qp()]);
+    ivec2 mv=motionQ(tileID);
+    if(inter() && row>=rows)return;
+    borders[lane]=0;
+    barrier();
+    for(uint diag=0;diag<(inter()?1:7+rows);diag++){
+        uint y=inter()?row:diag-x,block=y*8+x;
+        bool valid=y<rows;
+        uint at=coeffAt(tileID,block),off=lane*8;
+        int pred=128;
+        if(valid){
+            uint top=inter() || y==0?0:borders[block-8]&65535u;
+            uint side=inter() || x==0?0:borders[block-1]>>16;
+            if(diag>0)pred=int((top+side+((x*y==0)?4:8))>>((x*y==0)?3:4));
+            if(inter())pred=0;
+            for(uint k=0;k<8;k++){
+                int val=int(a[at+i*8+k]);
+                if(i+k==0){
+                    int dc=quantDC(val-64*pred,q);
+                    records[block]=uint(dc);val=dc*q;
+                }else val*=ac;
+                m[off+k]=val;
+            }
+            inverse(off);
+            if(i<2){
+                uint slot=64*i+block;
+                uint above=!inter() && y>0?chroma[slot-8]:128u,west=!inter() && x>0?chroma[slot-1]:128u;
+                int uvPred=int(x==0?above&255:y==0?west&255:((above&255)+(west&255)+1)>>1);
+                uint pos=tileID*STRIDE+68+slot;
+                uint uv=(p.w*p.height+i*(p.w*p.height/4))+
+                    (tileID/(p.w/64)*32+y*4)*(p.w/2)+tileID%(p.w/64)*32+x*4;
+                uint chromaRow[4];
+                int sum=0;
+                for(uint j=0;j<4;j++){
+                    uint word=regular()?a[tileID*STRIDE+41024+16*block+i*4+j]:inter()?uvPredict(uv+j*(p.w/2),mv):uint(uvPred)*0x01010101u;
+                    chromaRow[j]=word;
+                    for(uint z=0;z<4;z++)sum+=int((word>>(8*z))&255);
+                }
+                int dc=quantDC((int(a[pos])-sum)*2,q);
+                int residual=((rot(rot(dc*q*2896)*2896)+8)>>4);
+                for(uint j=0;j<4;j++){
+                    uint result=0;
+                    for(uint z=0;z<4;z++)result|=uint(clamp(int((chromaRow[j]>>(8*z))&255)+residual,0,255))<<(8*z);
+                    savePixels((uv+j*(p.w/2))/4,result);
+                    if(j==0)chroma[slot]=result&255;
+                }
+                a[pos]=uint(dc)<<8;
+            }
+        }
+        barrier();
+        int col[8];
+        if(valid)for(uint k=0;k<8;k++)col[k]=(m[64*x+8*k+i]+1)>>1;
+        barrier();
+        if(valid){
+            for(uint k=0;k<8;k++)m[off+k]=col[k];
+            inverse(off);
+            uint bottom=0,right=0;
+            for(uint k=0;k<8;k++){
+                int px=inter()?int((a[tileID*STRIDE+40000+block*16+k*2+i/4]>>(8*(i%4)))&255):pred;
+                int value=clamp(px+((m[off+k]+8)>>4),0,255);
+                m[off+k]=value;
+                if(k==7)bottom=uint(value);
+                if(i==7)right+=uint(value);
+            }
+            if(!inter())atomicAdd(borders[block],bottom+(right<<16));
+        }
+        barrier();
+        if(valid){
+            uint px=tileID%(p.w/64)*64+x*8,py=tileID/(p.w/64)*64+y*8+i;
+            for(uint b=0;b<2;b++){
+                uint pixels=0;
+                for(uint k=0;k<4;k++)pixels|=uint(m[64*x+(b*4+k)*8+i])<<(8*k);
+                savePixels((py*p.w+px)/4+b,pixels);
+            }
+        }
+        barrier();
+    }
+    if(lane/8<rows && (!inter() || lane/8==row))a[coeffAt(tileID,lane)]=records[lane];
+}
+uint levelAt(uint at,uint x,uint y){
+    return (x>=8 || y>=8)?0u:uint(abs(int(a[at+8*y+x])));
+}
+void signs(int level,int top,int west,bool dc){
+    if(level==0)return;
+    uint mag=uint(abs(level));
+    int d=top+west;
+    if(dc)sym(Dc_Sign+(qctx()*6+(d<0?1:d>0?2:0))*3,uint(level<0),2);
+    else bit1(uint(level<0));
+    if(mag>=15)token(0x80000000u|(mag-14));
+}
+void luma(uint index,uint x,uint y){
+    uint at=coeffAt(index,y*8+x);
+    int top=y==0?0:sign(int(a[at-512]));
+    int west=x==0?0:sign(int(a[at-64]));
+    uint q=qctx(),group=(q*5+1)*2;
+    int last=int(a[base+4+y*8+x]);
+    if(last==0 && a[at]==0)last=-1;
+    sym(Txb_Skip+group*13*3/2,uint(last<0),2);
+    if(last<0)return;
+    if(inter())sym(Inter+3*(0),1,2);else sym(Intra_Tx_Type_Set2+13*6,1,5);
+    int e=last==0?0:1+findMSB(last);
+    sym(Eob_Pt_64+q*32,uint(e),7);
+    if(e>=2){
+        uint rem=uint(last)-(1u<<(e-1));
+        sym(Eob_Extra+(group*9+e-2)*3,rem>>(e-2),2);
+        for(int j=e-3;j>=0;--j)bit1((rem>>j)&1);
+    }
+    for(int k=last;k>=0;--k){
+        uint pos=SCAN[k],x0=pos%8,y0=pos/8;
+        uint v=levelAt(at,x0,y0);
+        uint r=levelAt(at,x0+1,y0),b=levelAt(at,x0,y0+1),d=levelAt(at,x0+1,y0+1);
+        if(k==last){
+            uint ctx=k==0?0:k<=8?1:k<=16?2:3;
+            sym(Coeff_Base_Eob+(group*4+ctx)*4,min(v,3u)-1,3);
+        }else{
+            uint sum=min(3u,r)+min(3u,b)+min(3u,d)+min(3u,levelAt(at,x0+2,y0))+min(3u,levelAt(at,x0,y0+2));
+            uint ctx=pos==0?0:min(4u,(sum+1)/2)+CTX_OFFSET[5*min(y0,4u)+min(x0,4u)];
+            sym(Coeff_Base+(group*42+ctx)*5,min(3u,v),4);
+        }
+        if(v>=3){
+            uint mag=min(6u,(r+b+d+1)/2);
+            uint ctx=mag+(pos==0?0:(max(x0,y0)<2?7:14));
+            for(uint i=3;i<=min(v,14u);i+=3)sym(Coeff_Br+(group*21+ctx)*5,min(v-i,3u),4);
+        }
+    }
+    for(int k=0;k<=last;k++)signs(int(a[at+SCAN[k]]),top,west,k==0);
+}
+
+// One NEWMV per tile. Components are in quarter-pel units. Class and
+// fractional distributions are independent for the two axes.
+void mvComponent(int v){
+    if(v==0)return;
+    binary(16384,uint(v<0));
+    int z=(abs(v)-1)>>2;
+    uint f=uint((abs(v)-1)&3);
+    if(z<2){
+        code(32768,4096,10);binary(27648,uint(z));
+    }else{
+        if(z<4)code(4096,1792,9);
+        else if(z<8)code(1792,910,8);
+        else code(910,448,7);
+        binary(17408,uint(z&1));
+        if(z>=4)binary(17920,uint((z>>1)&1));
+        if(z>=8)binary(18944,uint((z>>2)&1));
+    }
+    uint u=z==0?16384:z==1?20480:24576;
+    uint v1=z==0?8192:z==1?11520:15360;
+    uint w=z==0?6144:z==1?8640:11520;
+    code(f==0?32768:f==1?u:f==2?v1:w,f==0?u:f==1?v1:f==2?w:0,3-f);
+}
+void motionSyntax(uint index,uint x,uint y,uint origin){
+    sym(Inter+3*(1),1,2);
+    bool edge=(x+y)==0;
+    sym(Inter+3*(edge?2:3),0,2);
+    sym(Inter+3*(edge?4:5),0,2);
+    sym(Inter+3*(edge?6:7),0,2);
+    ivec2 mv=motionQ(index);
+    bool moved=any(notEqual(mv,ivec2(0)));
+    if(edge && moved){
+        sym(Inter+3*(8),0,2); // NEWMV
+        if(mv.y==0)code(28672,21504,2);
+        else if(mv.x==0)code(21504,13440,1);
+        else code(13440,0,0);
+        mvComponent(mv.y);
+        mvComponent(mv.x);
+    }else{
+        // AV1 newmv_count includes the nearest row and column only.
+        // A merged origin can touch multiple blocks on either side.
+        bool touches=moved && ((x==origin && y<origin) || (y==origin && x<origin));
+        uint ctx=edge?8:x*y==0?(touches?9:10):(touches?16:11);
+        sym(Inter+3*ctx,1,2);
+        sym(Inter+3*(12),1,2);
+        sym(Inter+3*(edge?13:x*y==0?14:15),0,2); // NEARESTMV
+    }
+}
+bool skipAt(uint block){
+    return (a[base+4+block]|a[base+68+block]|a[base+132+block]|a[base+256+64*block])==0;
+}
+shared uint extent[stageID==2?64:1];
+void classify(uint k,uint rows){
+    uint x=k%8,y=k/8;
+    extent[k]=(y<rows && skipAt(k))?1:0;
+    barrier();
+    // Merge all aligned, fully populated zero-residual siblings.
+    for(uint s=2;s<=8;s*=2){
+        uint left=x&~(s-1),top=y&~(s-1);
+        uint b=top*8+left,step=s/2;
+        bool merge=top+s<=rows && extent[b]==step && extent[b+step]==step &&
+            extent[b+step*8]==step && extent[b+step*9]==step;
+        barrier();
+        if(merge)extent[k]=s;
+        barrier();
+    }
+}
+bool writePartition(uint x,uint y,uint n,uint rows,uint size){
+    if(((x%n)|(y%n))!=0)return false;
+    uint ctx=uint(y!=0 && extent[(y-1)*8+x]<n)+2*uint(x!=0 && extent[y*8+x-1]<n);
+    uint off=(n==8?Partition_W64:n==4?Partition_W32:Partition_W16)+ctx*11;
+    if(y+n/2<rows)sym(off,size==n?0:3,10);
+    else edgeSplit(off);
+    return size==n;
+}
+void syntaxBlock(uint index,uint k){
+    base=index*STRIDE;
+    if(cacheCDF==0 && adapt())for(uint j=k;j<InitSize;j+=64)a[base+CDF+j]=src[Init+qctx()*InitSize+j];
+    tape=base+TAPE+SLOT*k;
+    usedSymbols=0;
+    uint rows=min(8u,p.height/8-index/(p.w/64)*8);
+        uint x=(k&1)|((k>>1)&2)|((k>>2)&4);
+        uint y=((k>>1)&1)|((k>>2)&2)|((k>>3)&4);
+        uint block=y*8+x;
+        bool large=inter() && (p.flags&2)!=0;
+        if(large)classify(k,rows);
+        else{extent[k]=1;barrier();}
+        uint size=max(1u,extent[block]);
+        if(size>1 && regular())wideChroma(index,block);
+        if(y>=rows || x%size!=0 || y%size!=0){a[base+COUNTS+k]=0;return;}
+        for(uint s=8;s>=2;s/=2)if(writePartition(x,y,s,rows,size))break;
+        if(size==1)sym(Partition_W8,0,4);
+        else atomicAdd(a[CTRL+9+findMSB(size)],1);
+        uint ctx=uint(y!=0 && skipAt(block-8))+uint(x!=0 && skipAt(block-1));
+        bool skip=skipAt(block);
+        sym(Skip+ctx*3,uint(skip),2);
+        if(inter())motionSyntax(index,x,y,max(1u,extent[0]));
+        else{
+            sym(Intra_Frame_Y_Mode,0,13);
+            sym(Uv_Mode_Cfl_Allowed,0,14);
+        }
+        if(skip){a[base+COUNTS+k]=usedSymbols;return;}
+        luma(index,x,y);
+        for(uint j=1;j<3;j++){
+            uint pos=base+4+j*64+y*8+x;
+            int top=y==0?0:sign(int(a[pos-8])>>8);
+            int left=x==0?0:sign(int(a[pos-1])>>8);
+            chromaDC(int(a[pos])>>8,top,left);
+        }
+
+    a[base+COUNTS+k]=usedSymbols;
+}
+void tile(uint index){
+    base=index*STRIDE;low=0;rng=32768;cnt=-9;len=0;partial=0;
+    for(uint k=0;k<64;k++){
+        uint at=base+TAPE+k*SLOT;
+        uint n=a[base+COUNTS+k];
+        // One escape token per Golomb suffix bounds scratch even on noisy
+        // low-qindex blocks. A regular interval never sets the top bit.
+        for(uint j=0;j<n;j++){
+            uint word=a[at+1+j];
+            if((word&0x80000000u)==0)consume((word&0x40000000u)!=0?updateCDF(word):word);
+            else{
+                uint g=word&0x7fffffffu;
+                for(int bit=2*findMSB(g);bit>=0;--bit){
+                    uint b=(g>>bit)&1u;
+                    consume(b!=0?256u:512u|(256u<<10)|(1u<<20));
+                }
+            }
+        }
+    }
+    finish();
+    if(adapt())atomicAdd(a[CTRL+13],1);
+}
+// Header fields are written on device, including all frame-dependent sizes.
+uint cursor;
+void put(uint value){records[cursor++]=value&255;}
+// Read up to four bytes of a tile including its little-endian size
+// prefix. Zero padding in the final word allows a following tile to
+// supply the remainder of a straddling output word.
+uint tileWord(uint id,uint offset,uint bytes){
+    uint at=id*STRIDE+DATA;
+    uint prefix=id+1<p.count?2:0;
+    if(offset<prefix)return ((bytes-1)>>(8*offset))|(a[at]<<(8*(prefix-offset)));
+    uint pos=offset-prefix,shift=8*(pos&3);
+    uint v=a[at+pos/4]>>shift;
+    if(shift!=0 && (pos/4+1)*4<bytes)v|=a[at+pos/4+1]<<(32-shift);
+    return v;
+}
+uint accumulator,used;
+void bits(uint v,uint n){
+    for(int b=int(n)-1;b>=0;b--){
+        accumulator=2*accumulator+((v>>b)&1);
+        if(++used==8){put(accumulator);used=0;accumulator=0;}
+    }
+}
+void alignByte(){if(used!=0)bits(0,8-used);}
+shared uint headerSize;
+void header(uint lane){
+    // Reuse the reconstruction scratch for header bytes (records),
+    // local offsets (m), and group sums (borders).
+    // Each thread scans eight tiles. Only the 64 partial sums need
+    // inter-thread communication. At most 30 x 17 tiles per frame.
+    uint sz=0,sum=0;
+    for(uint j=0;j<8;j++){
+        uint i=lane*8+j;
+        m[i]=int(sum);
+        if(i<p.count){
+            uint n=a[LENGTHS+i];
+            sum+=n+2*uint(i+1<p.count);
+        }
+    }
+    borders[lane]=sum;
+    if(lane==0){
+        cursor=0;accumulator=0;used=0;
+        put(0x12);put(0);
+        if(!inter()){
+        put(0x0a);sz=cursor++; // sequence header
+        bits(0,5);bits(0,19);bits(31,5);bits(0,1);
+        bits(10,4);bits(10,4);bits(p.w-1,11);bits(p.height-1,11);
+        bits(0,14); // frame ID, 64 SB, intra, inter, screen, superres, CDEF, restoration
+        bits(0,2);bits(1,1);bits(1,8);bits(1,8);bits(1,8); // limited BT.709
+        bits(0,5);bits(1,1);alignByte();
+        uint stop=cursor;cursor=sz;put(stop-sz-1);cursor=stop;
+        }
+        put(0x32);sz=cursor;cursor+=3;
+        if(inter()){
+            bits(3,4);bits(adapt()?2:3,2);bits(0,1); // shown P, resilient, fixed size
+            bits(1,8);bits(0,21); // refresh slot 0, read slot 0
+            bits((p.flags&128)!=0 && !regular()?6:0,6); // render size, precision, fixed filter, motion mode
+        }else{
+        bits(0,3);bits(1,1);bits(1,1);bits(0,2); // shown key, frozen probabilities
+        }
+        bits(1,1);
+        if(adapt())bits(1,1); // do not carry tile context across frames
+        uint logs=uint(findMSB(p.w/64-1)+1)+uint(findMSB((p.height+63)/64-1)+1);
+        bits(0xffff,logs);
+        if(logs>0){bits(0,logs);bits(1,2);}
+        bits(qp(),8);bits(0,6);bits(0,16);bits(0,1);
+        if(inter())bits(0,1);
+        bits(1,1);
+        if(inter())bits(0,7);
+        alignByte();
+        if(logs!=0)put(0);
+        headerSize=cursor;
+    }
+    barrier();
+    for(uint step=1;step<64;step*=2){
+        if(lane>=step)sum+=borders[lane-step];
+        barrier();
+        borders[lane]=sum;
+        barrier();
+    }
+    uint start=headerSize+(lane==0?0:borders[lane-1]);
+    for(uint j=0;j<8;j++){
+        uint i=lane*8+j;
+        if(i<p.count)a[STARTS+i]=start+uint(m[i]);
+    }
+    if(lane!=0)return;
+    h[OUT+1]=a[STATUS];
+    if(a[STATUS]!=0)return;
+    uint headBytes=cursor;
+    cursor+=borders[63];
+    if(cursor>=(RECON-OUT-4)*4 || cursor>=2097152){a[STATUS]=8;h[OUT+1]=8;return;}
+    uint bytes=cursor-sz-3;
+    finishFrame(cursor);
+    h[OUT]=cursor;h[OUT+2]=p.frame;h[OUT+3]=p.count;
+    cursor=sz;put(128|(bytes&127));put(128|((bytes>>7)&127));put(bytes>>14);
+    for(uint i=0;i<headBytes;i+=4){
+        uint word=0;
+        for(uint j=0;j<4 && i+j<headBytes;j++)word|=records[i+j]<<(j*8);
+        if(i+4>headBytes)word|=tileWord(0,0,a[LENGTHS])<<(8*(headBytes-i));
+        h[OUT+4+i/4]=word;
+    }
+}
+void main(){
+    uint tileID=gl_WorkGroupID.x,lane=gl_LocalInvocationIndex;
+    if(stageID==9){
+        if(inter() && (p.flags&256)!=0){
+            uint id=(p.flags&32)!=0?a[JOBS+tileID]:tileID;
+            if(a[id*STRIDE+196]!=0)fractional(id,lane);
+        }
+    }else if(stageID==7){
+        if(lane==0)beginFrame();
+    }else if(stageID==8){
+        refine(tileID,lane);
+    }else if(stageID==6){
+        search(tileID,lane);
+    }else if(stageID==0){
+        transform(tileID,lane);
+    }else if(stageID==1){
+        reconstruct(tileID,lane);
+    }else if(stageID==2){
+        syntaxBlock(tileID,lane);
+    }else if(stageID==3){
+        if(cacheCDF!=0 && adapt()){
+            for(uint j=lane;j<InitSize;j+=64)localCDF[j]=src[Init+qctx()*InitSize+j];
+            barrier();
+        }
+        if(lane<p.lanes && tileID*p.lanes+lane<p.count)tile(tileID*p.lanes+lane);
+    }else if(stageID==4){
+        header(lane);
+    }else if(a[STATUS]==0){
+        uint bytes=a[LENGTHS+tileID],start=a[STARTS+tileID];
+        uint end=start+bytes+2*uint(tileID+1<p.count);
+        // Each aligned word belongs to the tile containing its first byte.
+        // Non-final tiles have at least three bytes, so only one neighbour
+        // is ever needed, including for a one-byte final tile.
+        for(uint i=((start+3)&~3u)+4*lane;i<end;i+=256){
+            uint word=tileWord(tileID,i-start,bytes);
+            if(i+4>end && tileID+1<p.count)
+                word|=tileWord(tileID+1,0,a[LENGTHS+tileID+1])<<(8*(end-i));
+            h[OUT+4+i/4]=word;
+        }
+    }
+}

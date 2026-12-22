@@ -1,0 +1,701 @@
+// Vulkan-only AV1 test encoder. The host moves YUV, submits the same
+// compute graph for each frame and wraps the returned OBUs in IVF.
+#include <vulkan/vulkan.h>
+#include <cstdlib>
+#include <stdexcept>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <io.h>
+#include <fcntl.h>
+double cpuMs(){
+    FILETIME a,b,k,u;
+    if(!GetProcessTimes(GetCurrentProcess(),&a,&b,&k,&u))throw std::runtime_error("GetProcessTimes");
+    return ((double(k.dwHighDateTime)+u.dwHighDateTime)*4294967296.0+k.dwLowDateTime+double(u.dwLowDateTime))*0.0001;
+}
+#else
+#include <time.h>
+double cpuMs(){
+    timespec ts{};
+    if(clock_gettime(CLOCK_PROCESS_CPUTIME_ID,&ts))throw std::runtime_error("clock_gettime");
+    return ts.tv_sec*1000.0+ts.tv_nsec/1e6;
+}
+#endif
+#include <string>
+#include <vector>
+#include <cstdio>
+#include <cstdint>
+#include <stdexcept>
+#include <cstring>
+#include <algorithm>
+#include <chrono>
+#include <fstream>
+#include <memory>
+#include <iostream>
+#include <sstream>
+#include <filesystem>
+using U=uint32_t;
+using Clock=std::chrono::steady_clock;
+void check(VkResult v){if(v!=VK_SUCCESS)throw std::runtime_error("Vulkan error "+std::to_string(int(v)));}
+void need(bool ok,const char *msg){if(!ok)throw std::runtime_error(msg);}
+namespace fs=std::filesystem;
+// Tile grid in superblocks. Legacy: min(8, SBs) per axis. Flag bit 28
+// picks the AV1 Level 5.0 grid (<= 8 columns, <= 64 tiles) with the
+// smallest worst-case tile, then the shortest keyframe wavefront, the
+// smallest tile-size spread, more tiles and squarer counts. The device
+// lists bound the wavefront to 48 diagonals of at most 768 jobs.
+static void tileGrid(U cols,U rows,U height,bool balanced,U& tc,U& tr){
+    tc=std::min(cols,8u);tr=std::min(rows,8u);
+    if(!balanced)return;
+    U best[5]={~0u,~0u,~0u,~0u,~0u};
+    for(U c=1;c<=std::min(cols,8u);c++)for(U r=1;r<=std::min(64/c,rows);r++){
+        U w=(cols+c-1)/c,h=(rows+r-1)/r,diag=(height%16?8:4)*w+4*h-1;
+        if(diag>48 || c*r*4*h>768)continue;
+        U key[5]={w*h,diag,w*h-(cols/c)*(rows/r),64-c*r,c>r?c-r:r-c};
+        if(std::lexicographical_compare(key,key+5,best,best+5)){std::copy(key,key+5,best);tc=c;tr=r;}
+    }
+}
+struct FileCloser{void operator()(FILE* f)const{if(f)std::fclose(f);}};
+static fs::path assetRoot(bool v2){
+    // Select a complete shader/table pair from the same installation.
+    if(const char* root=std::getenv("SOLO_DIR");root && *root)return root;
+    if(fs::exists(v2?"build/solo_v2.spv":"build/solo.spv") &&
+       fs::exists(v2?"build/av1_tables_v2.bin":"build/av1_tables.bin"))return ".";
+#ifdef _WIN32
+    char path[32768];
+    DWORD len=GetModuleFileNameA(nullptr,path,sizeof path);
+    if(len && len<sizeof path)return fs::path(std::string(path,len)).parent_path().parent_path();
+#elif defined(__linux__)
+    std::error_code error;
+    auto exe=fs::read_symlink("/proc/self/exe",error);
+    if(!error)return exe.parent_path().parent_path();
+#endif
+    return ".";
+}
+std::vector<U> readWords(const fs::path& path){
+    std::ifstream f(path,std::ios::binary|std::ios::ate);
+    if(!f)throw std::runtime_error("cannot read "+path.string()+" (check SOLO_DIR)");
+    auto size=f.tellg();need(size>0 && size%4==0,"input binary");
+    std::vector<U> v(size_t(size)/4);
+    f.seekg(0);need(bool(f.read(reinterpret_cast<char*>(v.data()),size)),"short binary");
+    return v;
+}
+struct Solo{
+    VkInstance instance{};VkPhysicalDevice gpu{};VkDevice dev{};VkQueue queue{};
+    VkBuffer buf[3]{};VkDeviceMemory mem[3]{};
+    // Optional input upload buffer (write-combined system memory or
+    // host-visible VRAM); output readback stays in HOST_CACHED buf[0].
+    VkBuffer bufIn{};VkDeviceMemory memIn{};U *inHost=nullptr;bool inBound=false;
+    const char *inputMode="cached";
+    U rangeCoop=0,subgroupSize=0;VkCommandPool pool{};VkCommandBuffer cmd{};
+    VkDescriptorPool dp{};VkDescriptorSetLayout dl{};VkDescriptorSet ds{};
+    VkPipelineLayout pl{};VkPipeline pipes[22]{};VkShaderModule module{};VkFence fence{};
+    VkQueryPool queries{};
+    double tickMs=0,stageMs[10]{},filterMs[3]{};
+    uint64_t mask=0;
+    U lanes=1,flags=0,kbps=0,txRatio=6;
+    bool directInput=false;
+    // Match the 512 tile regions, two I420 references and control
+    // lists in solo.comp. Offsets and lengths below are uint32 words.
+    static constexpr U CTRL=46080*512+2*(1920*1088*3/8),STAT=817000;
+    static_assert(CTRL+64+3*512 <= (96u<<18));
+    U *host=nullptr;
+    static constexpr U SRC=32768,OBU=840000,RECON=1500000;
+    ~Solo(){
+        if(dev){
+            vkDeviceWaitIdle(dev);
+            vkDestroyQueryPool(dev,queries,nullptr);
+            if(host)vkUnmapMemory(dev,mem[0]);
+            if(inHost)vkUnmapMemory(dev,memIn);
+            vkDestroyBuffer(dev,bufIn,nullptr);vkFreeMemory(dev,memIn,nullptr);
+            vkDestroyCommandPool(dev,pool,nullptr);vkDestroyFence(dev,fence,nullptr);
+            for(auto pipe:pipes)vkDestroyPipeline(dev,pipe,nullptr);
+            vkDestroyPipelineCache(dev,cache,nullptr);
+            vkDestroyShaderModule(dev,module,nullptr);
+            vkDestroyPipelineLayout(dev,pl,nullptr);vkDestroyDescriptorPool(dev,dp,nullptr);
+            vkDestroyDescriptorSetLayout(dev,dl,nullptr);
+            for(int i=0;i<3;i++){vkDestroyBuffer(dev,buf[i],nullptr);vkFreeMemory(dev,mem[i],nullptr);}
+            vkDestroyDevice(dev,nullptr);
+        }
+        if(instance)vkDestroyInstance(instance,nullptr);
+    }
+    // A cache is optional. Reject stale driver UUIDs, truncated files and
+    // corrupt payloads before passing any bytes to the driver.
+    static uint64_t fingerprint(const void *data,size_t size){
+        auto bytes=static_cast<const unsigned char*>(data);
+        uint64_t h=14695981039346656037ULL;
+        for(size_t i=0;i<size;i++)h=(h^bytes[i])*1099511628211ULL;
+        return h;
+    }
+    VkPipelineCache cache{};
+    fs::path assetDir;
+    std::string cachePath;
+    uint64_t loadedHash=0;
+    void openCache(const VkPhysicalDeviceProperties& props,const std::vector<U>& shader){
+        char name[160];
+        std::snprintf(name,sizeof name,"solo-%04x-%04x-%016llx-%u.cache",props.vendorID,props.deviceID,
+                      static_cast<unsigned long long>(fingerprint(shader.data(),shader.size()*4)),flags&512);
+        cachePath=(assetDir/name).string();
+        std::ifstream f(cachePath,std::ios::binary|std::ios::ate);
+        auto size=f.tellg();
+        std::vector<char> data;
+        VkPipelineCacheCreateInfo info{};info.sType=VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+        if(size>=40 && size<=64*1024*1024){
+            data.resize(size_t(size)-8);
+            uint64_t hash;
+            f.seekg(0);
+            if(f.read(reinterpret_cast<char*>(&hash),8) && f.read(data.data(),data.size()) &&
+               fingerprint(data.data(),data.size())==hash){
+                U header[4];std::memcpy(header,data.data(),16);
+                if(header[0]==32 && header[1]==VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
+                   header[2]==props.vendorID && header[3]==props.deviceID &&
+                   !std::memcmp(data.data()+16,props.pipelineCacheUUID,VK_UUID_SIZE)){
+                    loadedHash=hash;info.initialDataSize=data.size();info.pInitialData=data.data();
+                }
+            }
+        }
+        if(vkCreatePipelineCache(dev,&info,nullptr,&cache)!=VK_SUCCESS){
+            info.initialDataSize=0;info.pInitialData=nullptr;
+            check(vkCreatePipelineCache(dev,&info,nullptr,&cache));
+        }
+    }
+    void saveCache(){
+        size_t size=0;
+        if(vkGetPipelineCacheData(dev,cache,&size,nullptr)!=VK_SUCCESS || !size || size>(64u<<20))return;
+        std::vector<char> data(size);
+        if(vkGetPipelineCacheData(dev,cache,&size,data.data())!=VK_SUCCESS)return;
+        auto hash=fingerprint(data.data(),size);
+        if(hash==loadedHash)return;
+        std::ofstream f(cachePath,std::ios::binary);
+        f.write(reinterpret_cast<const char*>(&hash),8).write(data.data(),size);
+    }
+    void start(U index){
+        VkApplicationInfo app{};app.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO;app.apiVersion=VK_API_VERSION_1_1;
+        VkInstanceCreateInfo ci{};ci.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;ci.pApplicationInfo=&app;
+        check(vkCreateInstance(&ci,nullptr,&instance));
+        U count=0;check(vkEnumeratePhysicalDevices(instance,&count,nullptr));need(index<count,"adapter");
+        std::vector<VkPhysicalDevice> g(count);check(vkEnumeratePhysicalDevices(instance,&count,g.data()));
+        gpu=g[index];VkPhysicalDeviceProperties props;vkGetPhysicalDeviceProperties(gpu,&props);
+        std::fprintf(stderr,"device=%s id=%x:%x\n",props.deviceName,props.vendorID,props.deviceID);
+        vkGetPhysicalDeviceQueueFamilyProperties(gpu,&count,nullptr);
+        std::vector<VkQueueFamilyProperties> list(count);vkGetPhysicalDeviceQueueFamilyProperties(gpu,&count,list.data());
+        // Prefer an asynchronous compute family so that a concurrent 3D
+        // workload on the graphics queue does not delay frames.
+        std::string queueMode=std::getenv("SOLO_QUEUE")?std::getenv("SOLO_QUEUE"):"auto";
+        need(queueMode=="auto" || queueMode=="compute" || queueMode=="graphics","SOLO_QUEUE must be auto, compute or graphics");
+        const bool profiling=std::getenv("SOLO_PROFILE")!=nullptr;
+        auto usable=[&](U f){return (list[f].queueFlags&VK_QUEUE_COMPUTE_BIT) && (!profiling || list[f].timestampValidBits>0);};
+        U family=count;
+        for(int pass=0;pass<3 && family==count;pass++)for(U f=0;f<count;f++){
+            bool graphics=list[f].queueFlags&VK_QUEUE_GRAPHICS_BIT;
+            bool wanted=pass==2 || (pass==0?(queueMode=="graphics"?graphics:!graphics):(queueMode=="graphics"?!graphics:graphics));
+            if(usable(f) && wanted){family=f;break;}
+        }
+        need(family<count,"compute queue");
+        std::fprintf(stderr,"queue_family=%u queue_type=%s\n",family,(list[family].queueFlags&VK_QUEUE_GRAPHICS_BIT)?"graphics":"compute");
+        if(const char *arg=std::getenv("SOLO_FLAGS"))flags=std::stoul(arg);
+        if(const char *arg=std::getenv("SOLO_KBPS"))kbps=std::stoul(arg);
+        need(!(flags&65536) || (flags&2048),"GOLDEN requires filtered reference output");
+        need(flags<(1u<<31) && (!(flags&(1u<<28)) || (flags&1024)) && (!(flags&8388608) || (flags&65536)), "compound requires GOLDEN");
+        need(!(flags>>25) || ((flags&(1u<<25)) && (flags&491431)==491431 && !(flags&4194304)), "v2 requires Phase 5 base");
+        need(!(flags&(1u<<28)) || (flags&(1u<<25)), "balanced tiles require Jev v2");
+        need(!(flags&(1u<<29)) || (flags&(1u<<25)), "Phase 8B requires Jev v2");
+        need(!(flags&(1u<<30)) || (flags&(1u<<29)), "Phase 9 requires Phase 8B");
+        need(!(flags&(1u<<27)) || !(flags&16777216), "choose one TX set");
+        if((flags&16777216) && !(flags>>25)){
+            if(const char *arg=std::getenv("SOLO_TX_RATIO"))txRatio=std::stoul(arg);
+            need(txRatio>=2 && txRatio<=64,"TX energy ratio must be 2..64");
+        }
+        U jev=(flags>>19)&15;
+        need(!jev || ((jev==1 || jev==2 || jev==4 || jev==8) && (flags&523264)==(491431&523264)), "Jev requires Phase 5 base and one mode");
+        need( (flags<16384 || (flags&1024)) && (!(flags&256) || (flags&1)) && (!(flags&256) || (flags&128)) && (!(flags&24) || (flags&1)) && kbps<=100000,"unsupported flags or rate");
+        lanes=props.vendorID==0x1002 && !(flags&1024)?16:1;
+        if(const char* arg=std::getenv("SOLO_LANES"))lanes=std::stoul(arg);
+        need(lanes>=1 && lanes<=64,"range lane count");
+        VkPhysicalDeviceSubgroupProperties sub{};sub.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+        if(props.apiVersion>=VK_API_VERSION_1_1){
+            VkPhysicalDeviceProperties2 p2{};p2.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;p2.pNext=&sub;
+            vkGetPhysicalDeviceProperties2(gpu,&p2);
+        }
+        subgroupSize=sub.subgroupSize;
+        // The pipelined range stage runs four subgroups: coder, two CDF
+        // adapters and the tape fetcher. Workgroup = 4 x the reported size;
+        // the shader follows the compiled subgroups and falls back itself.
+        const bool coopOk=(flags&1024) && lanes==1 && subgroupSize>=16 && subgroupSize<=64 &&
+            (sub.supportedStages&VK_SHADER_STAGE_COMPUTE_BIT) && (sub.supportedOperations&VK_SUBGROUP_FEATURE_BASIC_BIT) &&
+            4*subgroupSize<=props.limits.maxComputeWorkGroupSize[0] && 4*subgroupSize<=props.limits.maxComputeWorkGroupInvocations;
+        bool coop=coopOk && props.deviceType!=VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+        if(const char* arg=std::getenv("SOLO_RANGE_COOP")){
+            need(!std::strcmp(arg,"0") || !std::strcmp(arg,"1"),"SOLO_RANGE_COOP must be 0 or 1");
+            coop=arg[0]=='1' && coopOk;
+            // A forced request falls back to the single-lane coder; both are bit-exact.
+            if(arg[0]=='1' && !coopOk)std::fprintf(stderr,"range_coop unavailable (needs v2, one lane, 16..64-wide subgroups)\n");
+        }
+        rangeCoop=coop?subgroupSize:0;
+        float priority=1;
+        VkDeviceQueueCreateInfo qi{};qi.sType=VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qi.queueFamilyIndex=family;qi.queueCount=1;qi.pQueuePriorities=&priority;
+        VkDeviceCreateInfo di{};di.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;di.queueCreateInfoCount=1;di.pQueueCreateInfos=&qi;
+        check(vkCreateDevice(gpu,&di,nullptr,&dev));vkGetDeviceQueue(dev,family,0,&queue);
+        const U scratchMiB=(flags&65536)?131u:(flags&1024)?128u:96u;
+        need(props.limits.maxStorageBufferRange>=(scratchMiB<<20),"insufficient device buffer range");
+        if(std::getenv("SOLO_PROFILE")){
+            U valid=list[family].timestampValidBits;
+            need(valid>0,"timestamps unsupported");
+            mask=~uint64_t(0)>>(64-valid);
+            tickMs=props.limits.timestampPeriod*1e-6;
+            VkQueryPoolCreateInfo pool{};pool.sType=VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+            pool.queryType=VK_QUERY_TYPE_TIMESTAMP;pool.queryCount=14;
+            check(vkCreateQueryPool(dev,&pool,nullptr,&queries));
+        }
+        VkDescriptorSetLayoutBinding binding[3]{};
+        VkDescriptorBufferInfo infos[3]{};
+        VkPhysicalDeviceMemoryProperties memory;vkGetPhysicalDeviceMemoryProperties(gpu,&memory);
+        for(U i=0;i<3;i++){
+            VkBufferCreateInfo bi{};bi.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+            bi.size=(i==0?11u:i==1?scratchMiB:4u)<<20;
+            bi.usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|(i==0?VK_BUFFER_USAGE_TRANSFER_SRC_BIT:
+                i==1?VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT:VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+            check(vkCreateBuffer(dev,&bi,nullptr,&buf[i]));
+            VkMemoryRequirements req;vkGetBufferMemoryRequirements(dev,buf[i],&req);
+            VkMemoryAllocateInfo ai{};ai.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;ai.allocationSize=req.size;
+            U flags=i?VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT:VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            U k=0;while(k<memory.memoryTypeCount && (!(req.memoryTypeBits&(1u<<k)) ||
+                (memory.memoryTypes[k].propertyFlags&flags)!=flags))k++;
+            need(k<memory.memoryTypeCount,"memory type");
+            if(i==0 && !std::getenv("SOLO_UNCACHED")){
+                U wanted=flags|VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+                for(U j=0;j<memory.memoryTypeCount;j++)
+                    if((req.memoryTypeBits&(1u<<j)) && (memory.memoryTypes[j].propertyFlags&wanted)==wanted){k=j;break;}
+            }
+            ai.memoryTypeIndex=k;
+            check(vkAllocateMemory(dev,&ai,nullptr,&mem[i]));check(vkBindBufferMemory(dev,buf[i],mem[i],0));
+            infos[i]={buf[i],0,bi.size};binding[i]={i,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
+        }
+        check(vkMapMemory(dev,mem[0],0,VK_WHOLE_SIZE,0,reinterpret_cast<void**>(&host)));
+        // On UMA the coherent transport buffer is already readable by
+        // compute. Binding 2 aliases only the immutable tables/input range.
+        const bool uma=props.deviceType==VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+        std::string mode=std::getenv("SOLO_INPUT_MODE")?std::getenv("SOLO_INPUT_MODE"):"auto";
+        need(mode=="auto" || mode=="cached" || mode=="wc" || mode=="rebar","SOLO_INPUT_MODE must be auto, cached, wc or rebar");
+        auto findType=[&](U bits,U required,U avoid)->U{
+            for(U j=0;j<memory.memoryTypeCount;j++){
+                U f=memory.memoryTypes[j].propertyFlags;
+                if((bits&(1u<<j)) && (f&required)==required && !(f&avoid))return j;
+            }
+            return ~0u;
+        };
+        // Measured: fread into HOST_CACHED memory plus a GPU copy beat both
+        // write-combined staging and host-visible VRAM on discrete and UMA.
+        if(mode=="auto")mode="cached";
+        directInput=(flags&1024) && uma && mode=="cached" && !std::getenv("SOLO_STAGE_INPUT");
+        if(mode!="cached"){
+            VkBufferCreateInfo bi{};bi.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;bi.size=4u<<20;
+            bi.usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+            check(vkCreateBuffer(dev,&bi,nullptr,&bufIn));
+            VkMemoryRequirements req;vkGetBufferMemoryRequirements(dev,bufIn,&req);
+            const U visible=VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            U k=~0u;
+            if(mode=="rebar"){
+                k=findType(req.memoryTypeBits,visible|VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+                if(k==~0u)k=findType(req.memoryTypeBits,visible|VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,0);
+                if(k==~0u)mode="wc";
+            }
+            if(mode=="wc"){
+                k=findType(req.memoryTypeBits,visible,VK_MEMORY_PROPERTY_HOST_CACHED_BIT|(uma?0:VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
+                if(k==~0u)k=findType(req.memoryTypeBits,visible,VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+                if(k==~0u)k=findType(req.memoryTypeBits,visible,0);
+            }
+            need(k!=~0u,"input memory type");
+            VkMemoryAllocateInfo ai{};ai.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;ai.allocationSize=req.size;ai.memoryTypeIndex=k;
+            if(vkAllocateMemory(dev,&ai,nullptr,&memIn)!=VK_SUCCESS){
+                // Small BAR windows can be exhausted; fall back to system memory.
+                need(mode=="rebar","input memory");
+                mode="wc";
+                k=findType(req.memoryTypeBits,visible,VK_MEMORY_PROPERTY_HOST_CACHED_BIT|VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                need(k!=~0u,"input memory type");
+                ai.memoryTypeIndex=k;check(vkAllocateMemory(dev,&ai,nullptr,&memIn));
+            }
+            check(vkBindBufferMemory(dev,bufIn,memIn,0));
+            check(vkMapMemory(dev,memIn,0,VK_WHOLE_SIZE,0,reinterpret_cast<void**>(&inHost)));
+            // Host-visible VRAM is read by compute directly; no per-frame copy.
+            inBound=mode=="rebar";
+            if(inBound)infos[2]={bufIn,0,4u<<20};
+        }
+        inputMode=directInput?"direct":mode=="cached"?"cached":mode=="wc"?"wc":"rebar";
+        std::fprintf(stderr,"input_mode=%s\n",inputMode);
+        assetDir=assetRoot(flags&1024)/"build";
+        auto tbl=readWords(assetDir/((flags&1024)?"av1_tables_v2.bin":"av1_tables.bin"));need(tbl.size()<SRC,"table overflow");
+        std::copy(tbl.begin(),tbl.end(),host);
+        if(inHost)std::copy(tbl.begin(),tbl.end(),inHost);
+        VkDescriptorSetLayoutCreateInfo li{};li.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        li.bindingCount=3;li.pBindings=binding;check(vkCreateDescriptorSetLayout(dev,&li,nullptr,&dl));
+        VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,3};
+        VkDescriptorPoolCreateInfo pi{};pi.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        pi.maxSets=1;pi.poolSizeCount=1;pi.pPoolSizes=&ps;check(vkCreateDescriptorPool(dev,&pi,nullptr,&dp));
+        VkDescriptorSetAllocateInfo dai{};dai.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        dai.descriptorPool=dp;dai.descriptorSetCount=1;dai.pSetLayouts=&dl;
+        check(vkAllocateDescriptorSets(dev,&dai,&ds));
+        VkWriteDescriptorSet wr{};wr.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        wr.dstSet=ds;wr.descriptorCount=3;wr.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;wr.pBufferInfo=infos;
+        if(directInput)infos[2]={buf[0],0,4u<<20};
+        vkUpdateDescriptorSets(dev,1,&wr,0,nullptr);
+        VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT,0,52};
+        VkPipelineLayoutCreateInfo lo{};lo.sType=VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        lo.setLayoutCount=1;lo.pSetLayouts=&dl;lo.pushConstantRangeCount=1;lo.pPushConstantRanges=&range;
+        check(vkCreatePipelineLayout(dev,&lo,nullptr,&pl));
+        auto shader=readWords(assetDir/((flags&1024)?"solo_v2.spv":"solo.spv"));
+        openCache(props,shader);
+        VkShaderModuleCreateInfo mi{};mi.sType=VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;mi.codeSize=shader.size()*4;mi.pCode=shader.data();
+        check(vkCreateShaderModule(dev,&mi,nullptr,&module));
+        VkComputePipelineCreateInfo cp{};cp.sType=VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+        cp.layout=pl;cp.stage.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        cp.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT;cp.stage.module=module;cp.stage.pName="main";
+        // Specialize per stage so that the entropy coder's register pressure
+        // does not constrain transform and motion workgroups on small GPUs.
+        VkSpecializationMapEntry fields[]={{0,0,sizeof(U)},{1,sizeof(U),sizeof(U)},{2,2*sizeof(U),sizeof(U)},{3,3*sizeof(U),sizeof(U)},{4,4*sizeof(U),sizeof(U)},{5,5*sizeof(U),sizeof(U)},{6,6*sizeof(U),sizeof(U)},{7,7*sizeof(U),sizeof(U)},{8,8*sizeof(U),sizeof(U)}};
+        // Generator appends the packed bank size for LDS specialization.
+        U bankWords=(flags&1024)?tbl.back():0;
+        need(!(flags&1024) || (bankWords>0 && bankWords<=2048),"invalid CDF size");
+        U cacheLanes=(flags&1024)?(lanes*bankWords*4+2048<=props.limits.maxComputeSharedMemorySize?lanes:0):U(lanes==1);
+        if(flags&1024)std::fprintf(stderr,"lanes=%u cacheCDF=%u bank=%u shared=%u subgroup=%u range_coop=%u\n",lanes,cacheLanes,bankWords,props.limits.maxComputeSharedMemorySize,subgroupSize,rangeCoop);
+        U rangeGroup=32;
+        if(flags&1024)if(const char* arg=std::getenv("SOLO_RANGE_GROUP"))rangeGroup=std::stoul(arg);
+        need(rangeGroup==32 || rangeGroup==64,"range group size");
+        U txGroup=64;
+        if(const char* arg=std::getenv("SOLO_TX_GROUP"))txGroup=std::stoul(arg);
+        need(txGroup==32 || txGroup==64,"transform group");
+        U values[]={0,flags&512u,cacheLanes,64,flags&65536u,flags&8388608u,(flags&(1u<<27))?2u:U(bool(flags&16777216u)),(flags>>25)&7u,rangeCoop};
+        VkSpecializationInfo spec{(flags&1024)?9u:3u,fields,(flags&1024)?sizeof values:3*sizeof(U),values};
+        cp.stage.pSpecializationInfo=&spec;
+        for(U i=0;i<((flags&1024)?22u:10u);i++){
+            if(i>=10 && i<=12 && !(flags&2048))continue;
+            if(i==20)continue;
+            if(i==21 && !(flags&4194304))continue;
+            if(i==15 && !(flags&393216))continue;
+            if((i==16 || i==18) && !(flags&262144))continue;
+            if((i==17 || i==19) && !(flags&131072))continue;
+            values[0]=i;
+            values[3]=i==3?(rangeCoop?4*rangeCoop:std::max(rangeGroup,lanes)):i==12?(subgroupSize>=64u?64u:32u):(i==0 || i==13 || i==14 || i==18)?txGroup:64u;
+            check(vkCreateComputePipelines(dev,cache,1,&cp,nullptr,&pipes[i]));
+        }
+        saveCache();
+        VkCommandPoolCreateInfo poolInfo{};poolInfo.sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        poolInfo.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;poolInfo.queueFamilyIndex=family;
+        check(vkCreateCommandPool(dev,&poolInfo,nullptr,&pool));
+        VkCommandBufferAllocateInfo ca{};ca.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        ca.commandPool=pool;ca.commandBufferCount=1;check(vkAllocateCommandBuffers(dev,&ca,&cmd));
+        VkFenceCreateInfo fi{};fi.sType=VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;check(vkCreateFence(dev,&fi,nullptr,&fence));
+        VkCommandBufferBeginInfo begin{};begin.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        check(vkBeginCommandBuffer(cmd,&begin));
+        VkBufferCopy upload{0,0,tbl.size()*4};
+        if(!directInput && !inBound)vkCmdCopyBuffer(cmd,buf[0],buf[2],1,&upload);
+        VkMemoryBarrier barrier{};barrier.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0,1,&barrier,0,nullptr,0,nullptr);
+        submit();
+    }
+    U *input()const{return inHost?inHost:host;}
+    void submit(){
+        check(vkEndCommandBuffer(cmd));check(vkResetFences(dev,1,&fence));
+        VkSubmitInfo sub{};sub.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO;sub.commandBufferCount=1;sub.pCommandBuffers=&cmd;
+        check(vkQueueSubmit(queue,1,&sub,fence));check(vkWaitForFences(dev,1,&fence,VK_TRUE,10000000000ULL));
+    }
+    U encode(U w,U height,U frame,U q,U limit,U trace,U gop,U zone){
+        const bool v2=(flags&1024)!=0;
+        U cols=w/64,rows=(height+63)/64,blocks=cols*rows;
+        U tc,tr;tileGrid(cols,rows,height,flags&(1u<<28),tc,tr);
+        const U tw=(cols+tc-1)/tc,th=(rows+tr-1)/tr;
+        U count=v2?tc*tr:blocks;
+        need(cols/tc<256 && rows/tr<256,"frame too large for the tile grid");
+        constexpr U ctrlV2=34816*64;
+        const bool wide=flags&131072,split=(flags&262144) && frame%gop!=0;
+        U jobs=w/16*(height/16)+w/8*((height/8)%2);
+        U syntaxJobs=split?w/8*(height/8):jobs;
+        check(vkResetCommandBuffer(cmd,0));VkCommandBufferBeginInfo bi{};bi.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        check(vkBeginCommandBuffer(cmd,&bi));
+        vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pl,0,1,&ds,0,nullptr);
+        if(queries){
+            vkCmdResetQueryPool(cmd,queries,0,14);
+            vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,queries,0);
+        }
+        VkBufferCopy upload{4*SRC,4*SRC,VkDeviceSize(w)*height*3/2};
+        if(!directInput && !inBound)vkCmdCopyBuffer(cmd,inHost?bufIn:buf[0],buf[2],1,&upload);
+        for(U stage=0;stage<10;stage++){
+            constexpr U order[]={7,6,8,9,0,1,2,3,4,5};U i=order[stage];
+            VkMemoryBarrier b{};b.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+            const bool intraP=v2 && (flags&4096) && frame%gop!=0 && i==0;
+            const bool indirect=intraP || (!v2 && (i==8 || (i==9 && (flags&256))) && (flags&32));
+            // Setup also reads rate-control state written by the preceding frame.
+            b.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT|(stage?0:VK_ACCESS_TRANSFER_WRITE_BIT);
+            b.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT|
+                (indirect?VK_ACCESS_INDIRECT_COMMAND_READ_BIT:0);
+            vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|(stage?0:VK_PIPELINE_STAGE_TRANSFER_BIT),
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|(indirect?VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT:0),
+                0,1,&b,0,nullptr,0,nullptr);
+            vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipes[i]);
+            // v2 packs the tile grid into spare bits (see tileGrid() in
+            // solo_v2.comp): a 14th push word cost ~1.5% per kernel on the iGPU.
+            U args[]={w,height,frame,count,i,q,limit,trace,gop,v2?lanes|(tc<<8)|(tr<<16):lanes,
+                      v2?zone|((cols/tc)<<8)|((rows/tr)<<16):zone,flags,kbps};
+            if((flags&16777216) && !(flags>>25))args[11]|=txRatio<<25;
+            if(!v2)vkCmdPushConstants(cmd,pl,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof args,args);
+            if(v2){
+                // Extra barriers stay within the existing ten timestamp intervals.
+                // Keyframe DC needs reconstructed left/top, in tile-local diagonals.
+                bool key=frame%gop==0;
+                U diagonals=(height%16?8:4)*tw+th*4-1;
+                U passes=i==0 && key?diagonals:intraP?1+diagonals:i==1?2:1;
+                for(U pass=0;pass<passes;pass++){
+                    if(pass){b.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&b,0,nullptr,0,nullptr);}
+                    args[4]=pass;
+                    vkCmdPushConstants(cmd,pl,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof args,args);
+                    U groups[]={key?count*th*4:jobs,pass?(syntaxJobs+63)/64:blocks,
+                                (syntaxJobs+63)/64,(count+lanes-1)/lanes,1,count,
+                                key?((flags&(32768|1u<<26))?blocks:1u):w/32*((height+31)/32),key?1u:(w*height/16+63)/64,jobs,1};
+                    if(i==0 && !pass && (wide || (flags&262144))){
+                        auto publish=[&](){
+                            b.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+                            vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,0,1,&b,0,nullptr,0,nullptr);
+                        };
+                        vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipes[15]);
+                        vkCmdDispatch(cmd,w/32*((height+31)/32),1,1);
+                        publish();
+                        bool teacher=split && (flags&4194304);
+                        if(teacher){
+                            args[4]=1;
+                            vkCmdPushConstants(cmd,pl,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof args,args);
+                            vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipes[13]);
+                            if(height>=16)vkCmdDispatch(cmd,w/16*(height/16),1,1);
+                            publish();
+                            vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipes[17]);
+                            vkCmdDispatchIndirect(cmd,buf[1],4*(ctrlV2+30));
+                            publish();
+                            args[4]=0;
+                            vkCmdPushConstants(cmd,pl,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof args,args);
+                        }
+                        if(split){
+                            vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipes[16]);
+                            vkCmdDispatchIndirect(cmd,buf[1],4*(ctrlV2+24));
+                            publish();
+                            vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipes[18]);
+                            vkCmdDispatchIndirect(cmd,buf[1],4*(ctrlV2+27));
+                        }
+                        if(teacher){
+                            publish();
+                            vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipes[21]);
+                            vkCmdDispatch(cmd,(jobs+63)/64,1,1);
+                            publish();
+                        }else if(!key && wide){
+                            vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipes[17]);
+                            vkCmdDispatchIndirect(cmd,buf[1],4*(ctrlV2+30));
+                        }
+                        vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipes[0]);
+                    }
+                    if(i==0 && key && wide && pass){
+                        vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipes[19]);
+                        vkCmdDispatchIndirect(cmd,buf[1],4*(ctrlV2+30));
+                        vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipes[0]);
+                    }
+                    if(i==0 && !key && !pass){
+                        // Specialize the two inter transform sizes. The key
+                        // and intra refresh dispatches retain diagonal order.
+                        if(height>=16){
+                            vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipes[13]);
+                            vkCmdDispatch(cmd,w/16*(height/16),1,1);
+                        }
+                        if(height%16){
+                            vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipes[14]);
+                            vkCmdDispatch(cmd,w/8,1,1);
+                        }
+                        vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipes[0]);
+                    }else if(intraP && pass){
+                        // Mirror LISTS + 48 * 768 in solo_v2.comp.
+                        constexpr U cells=32768,plane=1920*1088*3/8;
+                        constexpr U meta=34816*64+256+2*plane+2*1920*1088/4+2*1920*1088/16+2048;
+                        constexpr U commands=meta+cells*(6+96+752)+8*8704+cells+4096+48*768;
+                        static_assert(commands+3*48+2*510<=(128u<<18));
+                        vkCmdDispatchIndirect(cmd,buf[1],4*(commands+3*(pass-1)));
+                    }else vkCmdDispatch(cmd,groups[i],1,1);
+                }
+                // After classification, filtering only touches the reference planes.
+                // Allow independent filter groups to run alongside the serial
+                // range lanes. Profile runs isolate them in "reconstruct".
+                if(i==(queries?1u:3u) && (flags&2048)){
+                    for(U filter=10;filter<=12;filter++){
+                        if(queries)vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,queries,filter+1);
+                        if(queries || filter>10)vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&b,0,nullptr,0,nullptr);
+                        vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipes[filter]);
+                        if(filter==12)vkCmdDispatch(cmd,w/8*(height/8),1,1);
+                        else if(filter==10)vkCmdDispatch(cmd,w/16+1,(height+63)/64+1,3);
+                        else vkCmdDispatch(cmd,height/16+1,w/64,3);
+                        if(split && filter!=12){
+                            b.dstAccessMask|=VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+                            vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,0,1,&b,0,nullptr,0,nullptr);
+                            b.dstAccessMask&=~VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+                            args[4]=100;
+                            vkCmdPushConstants(cmd,pl,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof args,args);
+                            vkCmdDispatchIndirect(cmd,buf[1],4*(ctrlV2+27));
+                            args[4]=0;
+                            vkCmdPushConstants(cmd,pl,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof args,args);
+                        }
+                    }
+                }
+            }else if(indirect)vkCmdDispatchIndirect(cmd,buf[1],4*CTRL);
+            else vkCmdDispatch(cmd,i==7?1:i==0?count*64:i==1?count*8:i==3?(count+lanes-1)/lanes:i==4?1:count,1,1);
+            if(queries)vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,queries,stage+1);
+        }
+        VkMemoryBarrier b{};b.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        b.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;b.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&b,0,nullptr,0,nullptr);
+        submit();
+        if(queries){
+            uint64_t times[14];
+            check(vkGetQueryPoolResults(dev,queries,0,v2 && (flags&2048)?14:11,sizeof times,times,8,VK_QUERY_RESULT_64_BIT|VK_QUERY_RESULT_WAIT_BIT));
+            if(v2 && (flags&2048))for(U j=0;j<3;j++)
+                filterMs[j]=tickMs*((times[j==2?6:12+j]-times[11+j])&mask);
+            for(U i=0;i<10;i++)stageMs[i]=tickMs*((times[i+1]-times[i])&mask);
+        }
+        if(host[OBU+1])std::fprintf(stderr,"frame %u GPU status %u\n",frame,host[OBU+1]);
+        need(host[OBU+1]==0 && host[OBU+2]==frame && host[OBU+3]==count &&
+             host[OBU]>0 && host[OBU]<(RECON-OBU-4)*4,"GPU output error");
+        need(host[STAT+1]<=(((flags>>19)&15)?w/16*(height/16):(flags&262144)?w/32*((height+31)/32):count) && host[STAT+1]==host[STAT+3],"GPU queue count");
+        if((flags>>19)&15)need(host[STAT+13]==host[STAT+14] && host[STAT+13]<=jobs,"refine count");
+        return host[OBU];
+    }
+};
+static void runEncode(int argc,char **argv,Solo& gpu){
+        need(argc>=9 && argc<=13,"solo input.yuv output.ivf width height frames device qindex trace-prefix [scan-limit [trace [gop [deadzone64]]]]");
+        U limit=argc>=10?std::stoul(argv[9]):64,trace=argc>=11?std::stoul(argv[10]):0;
+        U gop=argc>=12?std::stoul(argv[11]):120;
+        U zone=argc>=13?std::stoul(argv[12]):48;
+        need(zone>=32 && zone<=128,"deadzone 32..128");
+        need(gop>0,"invalid GOP");
+        need(limit>=1 && limit<=64 && trace<=1,"scan or trace");
+        U w=std::stoul(argv[3]),h=std::stoul(argv[4]),n=std::stoul(argv[5]),q=std::stoul(argv[7]);
+        need(w && w<=1920 && !(w%64) && h>=8 && h<=1088 && !(h%8) && n && n<=1000000 && q && q<256,"geometry/quantizer");
+        const size_t frameBytes=size_t(w)*h*3/2;
+        bool pipeIn=std::string(argv[1])=="-",pipeOut=std::string(argv[2])=="-";
+#ifdef _WIN32
+        if(pipeIn)need(_setmode(_fileno(stdin),_O_BINARY)!=-1,"binary stdin");
+        if(pipeOut)need(_setmode(_fileno(stdout),_O_BINARY)!=-1,"binary stdout");
+#endif
+        if(!pipeIn)need(std::filesystem::file_size(argv[1])>=frameBytes*n,"short YUV");
+        std::unique_ptr<FILE,FileCloser> file(pipeIn?nullptr:std::fopen(argv[1],"rb"));
+        FILE* input=pipeIn?stdin:file.get();
+        need(input && !std::setvbuf(input,nullptr,_IONBF,0),"input open");
+        std::string prefix=argv[8];
+        std::ofstream local,timing(prefix+".csv"),recon;
+        if(!pipeOut)local.open(argv[2],std::ios::binary);
+        std::ostream &output=pipeOut?std::cout:local;
+        if(trace)recon.open(prefix+".blocks",std::ios::binary);
+        need(output && timing && recon,"open output");
+        auto begin=Clock::now();
+        if(!gpu.dev)gpu.start(std::stoul(argv[6]));
+        if(const char* test=std::getenv("SOLO_QUEUE_TEST")){
+            U mode=std::stoul(test);
+            need(trace && (gpu.flags&3145728) && mode<=4 && h%16==0,"queue test requires aligned trace");
+            trace|=mode<<1;
+        }
+        // Optional cold-start warmup: complete keyframe-led sequences on a
+        // zero frame with identical settings. Frame 0 resets rate control
+        // and every reference, so the real sequence is unchanged.
+        U warmup=0;
+        if(const char* arg=std::getenv("SOLO_WARMUP"))warmup=std::stoul(arg);
+        need(warmup<=1000,"SOLO_WARMUP 0..1000");
+        if(warmup){
+            std::memset(gpu.input()+Solo::SRC,0,frameBytes);
+            for(U i=0;i<warmup;i++)gpu.encode(w,h,i,q,limit,0,gop,zone);
+            std::fprintf(stderr,"warmup=%u\n",warmup);
+        }
+        U header[]={0x46494b44u,32u<<16,0x31305641u,w|(h<<16),60,1,n,0};
+        output.write((char*)header,sizeof header);
+        if(pipeOut)output.flush();
+        timing<<"frame,bytes,ms";
+        if(gpu.queries)timing<<",setup,search,refine,fraction,dct,reconstruct,syntax,range,header,pack,read_ms,submit_wait_ms,write_ms";
+        if(gpu.queries && (gpu.flags&1024))timing<<",dlf_v,dlf_h,cdef";
+        timing<<",q,queued,votes,executed,skip16,skip32,skip64,cdf,fractional,deadzone,coded32,splits,wide,split8_leaves,refine_queued,refine_executed,me_votes,merge_votes,split_votes,guard_overrides,rule_heavy16,ai_votes,split_queued,split_executed,split_accepted,wide_selected,wide_coded,compound16,compound32,compound_fractional,adst_dct,dct_adst,adst_adst,adst8,adst16,flags,kbps\n";
+        std::ofstream route,heads;
+        if(trace && (gpu.flags>>25))heads.open(prefix+".heads",std::ios::binary);
+        need(!(gpu.flags&4194304) || trace,"teacher requires trace");
+        if(trace && (((gpu.flags>>19)&15) || (!(gpu.flags&1024) && (gpu.flags&24))))route.open(prefix+".route",std::ios::binary);
+        double cpuStart=cpuMs();
+        auto start=Clock::now();
+        for(U i=0;i<n;i++){
+            auto t=Clock::now();
+            need(std::fread(gpu.input()+Solo::SRC,1,frameBytes,input)==frameBytes,"input read");
+            auto queued=Clock::now();
+            U bytes=gpu.encode(w,h,i,q,limit,trace,gop,zone);
+            auto done=Clock::now();
+            U fh[]={bytes,i,0};
+            output.write((char*)fh,12);output.write((char*)(gpu.host+Solo::OBU+4),bytes);
+            if(pipeOut)output.flush();
+            if(trace)recon.write((char*)(gpu.host+Solo::RECON),w*h*3/2);
+            need(output && recon,"frame write");
+            timing<<i<<","<<bytes<<","<<std::chrono::duration<double,std::milli>(Clock::now()-t).count();
+            if(gpu.queries){
+                for(double ms:gpu.stageMs)timing<<","<<ms;
+                timing<<","<<std::chrono::duration<double,std::milli>(queued-t).count()
+                    <<","<<std::chrono::duration<double,std::milli>(done-queued).count()
+                    <<","<<std::chrono::duration<double,std::milli>(Clock::now()-done).count();
+                if(gpu.flags&1024)for(double ms:gpu.filterMs)timing<<","<<ms;
+            }
+            for(U k=0;k<10;k++)timing<<","<<gpu.host[Solo::STAT+k];
+            for(U k=10;k<13;k++)timing<<","<<((gpu.flags&393216)?gpu.host[Solo::STAT+k]:0);
+            timing<<","<<((gpu.flags&262144)?4*gpu.host[Solo::STAT+11]:0);
+            auto stat=[&](U k){return (gpu.flags&393216)?gpu.host[Solo::STAT+k]:0u;};
+            for(U k=13;k<=19;k++)timing<<","<<stat(k);
+            timing<<","<<stat(15)+stat(16)+stat(17)<<","<<stat(1)<<","<<stat(3)<<","<<stat(11)<<","<<stat(12)<<","<<stat(10);
+            if(trace && (gpu.flags>>25)){
+                const U sb=w/64*((h+63)/64);
+                need(bool(heads.write((char*)(gpu.host+2630000),sb*10*4)),"AQ trace");
+                need(bool(heads.write((char*)(gpu.host+2635120),sb*16*14*4)),"TX trace");
+            }
+            if(trace && ((gpu.flags>>19)&15) && i%gop)
+                need(bool(route.write((char*)(gpu.host+2300000),w/16*(h/16)*40*4)),"Jev trace write");
+            for(U k=20;k<28;k++)timing<<","<<((gpu.flags&1024)?gpu.host[Solo::STAT+k]:0u);
+            timing<<","<<gpu.flags<<","<<gpu.kbps<<"\n";
+            if(trace && !(gpu.flags&1024) && (gpu.flags&24) && i%gop)need(bool(route.write((char*)(gpu.host+Solo::STAT+64),w/64*((h+63)/64)*24)),"route write");
+        }
+        output.flush();if(trace)recon.flush();timing.flush();need(output && timing && recon,"flush");
+        auto end=Clock::now();
+        std::fprintf(stderr,"frames=%u init_ms=%.3f fps=%.3f total_fps=%.3f cpu_ms=%.3f\n",n,
+            std::chrono::duration<double,std::milli>(start-begin).count(),
+            n/std::chrono::duration<double>(end-start).count(),n/std::chrono::duration<double>(end-begin).count(),cpuMs()-cpuStart);
+}
+// Batch verification reuses Vulkan pipelines. Each line starts a new
+// independent keyframe sequence with the same flags and device.
+int main(int argc,char **argv){
+    try{
+        Solo gpu;
+        if(argc==3 && std::string(argv[1])=="--batch"){
+            std::ifstream manifest(argv[2]);
+            need(bool(manifest),"manifest");
+            std::string line,device;
+            while(std::getline(manifest,line)){
+                std::istringstream in(line);
+                std::vector<std::string> fields{argv[0]};
+                std::string token;
+                while(in>>token)fields.push_back(token);
+                need(fields.size()==14,"batch fields");
+                if(device.empty())device=fields[6];
+                need(device==fields[6],"batch device");
+                U kbps=std::stoul(fields.back());fields.pop_back();
+                need(kbps<=100000,"batch rate");
+                if(!gpu.dev)gpu.start(std::stoul(device));
+                gpu.kbps=kbps;
+                std::vector<char*> args;
+                for(auto& field:fields)args.push_back(field.data());
+                runEncode(int(args.size()),args.data(),gpu);
+            }
+        }else runEncode(argc,argv,gpu);
+    }catch(const std::exception &e){std::fprintf(stderr,"%s\n",e.what());return 1;}
+    return 0;
+}

@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "seeds": [
+    8911,
+    391,
+    8721
+  ],
+  "features": [
+    "best",
+    "gap",
+    "zero",
+    "zero_best",
+    "edge"
+  ],
+  "weights": [
+    260,
+    -1764,
+    -496,
+    -606,
+    69
+  ],
+  "bias": 808648,
+  "threshold": -275000,
+  "validation": {
+    "expanded": 944,
+    "count": 1536,
+    "retained_gain": 0.9984782338142395,
+    "missed_sad": 314,
+    "large_gain_recall": 0.9973118305206299
+  },
+  "test": {
+    "expanded": 954,
+    "count": 1536,
+    "retained_gain": 0.9867507219314575,
+    "missed_sad": 3103,
+    "large_gain_recall": 0.9947090148925781
+  },
+  "torch": "2.2.2+cpu",
+  "sha256": "5b58c3b6628cb4ed7a84d724d25ff56a558be0fdbc3e0b1d47cb6d9a187a828a"
+}

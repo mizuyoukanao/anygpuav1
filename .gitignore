@@ -1,0 +1,41 @@
+# Build outputs and external checkouts
+build/
+deps/
+results/
+reports/
+
+# Python caches
+__pycache__/
+*.py[cod]
+.venv/
+
+# Media, traces, and temporary artifacts
+*.y4m
+*.ivf
+*.yuv
+*.mp4
+*.mkv
+*.csv
+*.log
+*.zip
+
+# Compiled binaries and generated shader/table binaries
+*.exe
+*.dll
+*.so
+*.dylib
+*.auo2
+*.lib
+*.a
+*.obj
+*.o
+*.pdb
+*.exp
+*.spv
+*.bin
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

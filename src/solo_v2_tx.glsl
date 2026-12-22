@@ -1,0 +1,497 @@
+// AV1 EIGHTTAP_REGULAR, even phases of the 16-phase filters. Outer
+// zeros omitted. Four-wide edge chroma uses the short filter.
+shared int tx[(stageID==17 || stageID==19)?1536:stageID==0 || stageID>=13?384:1],prediction[(stageID==17 || stageID==19)?1536:stageID==0 || stageID>=13?384:1];
+shared uint ends[3],dcPred[3],lastY,prevY;
+uint scanTable(uint n){return n==32?Scan_32x32:n==16?Scan_16x16:n==8?Scan_8x8:Scan_4x4;}
+uint planeBase(uint plane){return plane==0?0:p.w*p.height+(plane-1)*(p.w*p.height/4);}
+uint mcReference;
+uint refWord(uint address){
+    uint i=mcReference+address/4,s=8*(address%4);
+    return s==0?a[i]:((a[i]>>s)|(a[i+1]<<(32-s)));
+}
+// Fractions are quarters of a luma pixel. Each chroma fraction is one
+// eighth, so a pair of byte lanes can be interpolated without carries.
+uint bilinear(uint addr,uint stride,uint dx,uint dy){
+    uint tl=refWord(addr);
+    if((dx|dy)==0)return tl;
+    uint tr=refWord(addr+uint(dx!=0)),bl=refWord(addr+uint(dy!=0)*stride);
+    uint br=refWord(addr+uint(dy!=0)*stride+uint(dx!=0));
+    const uint mask=0x00ff00ffu;
+    uint c0=(8-dx)*(8-dy),c1=dx*(8-dy),c2=(8-dx)*dy,c3=dx*dy;
+    uint even=(tl&mask)*c0+(tr&mask)*c1+(bl&mask)*c2+(br&mask)*c3;
+    uint odd=((tl>>8)&mask)*c0+((tr>>8)&mask)*c1+((bl>>8)&mask)*c2+((br>>8)&mask)*c3;
+    return (((even+0x200020u)>>6)&mask)|((((odd+0x200020u)>>6)&mask)<<8);
+}
+// Horizontal pass includes the five halo rows needed by the vertical pass.
+// Maximum scratch is 32*37 + 2*16*21 signed intermediate values.
+shared int lines[stageID>=13 && tapFilter!=0?(stageID==17?1856:544):1];
+uint lineBase(uint pl,uint side){return pl==0?0:side*(side+5)+(pl-1)*(side/2)*(side/2+5);}
+// Pitches include the five halo samples and up to three alignment bytes.
+// Replicate the outermost pixel in words beyond either image edge.
+// Reuse transform memory before the prediction barrier.
+int haloSample(uint i){return (tx[i>>2]>>(8*(i&3)))&255;}
+uint haloBase(uint pl){if(wideTx())return pl==0?0:40*37+(pl-1)*24*21;return pl==0?0:24*21+(pl-1)*16*13;}
+void horizontalMC(uvec2 b,uint side,ivec2 mv,uint lane){
+    [[unroll]] for(uint pl=0;pl<3;pl++){
+        uint uv=uint(pl!=0),n=side>>uv,pitch=wideTx()?(uv==0?40:24):uv==0?24:16;
+        ivec2 size=ivec2(p.w,p.height)>>uv,v=uv==0?2*mv:mv;
+        if(((v.x|v.y)&7)==0)continue;
+        ivec2 origin=ivec2(b)*(8>>uv)+(v>>3)-2;
+        for(uint j=lane;j<(n+5)*(pitch/4);j+=gl_WorkGroupSize.x){
+            int y=clamp(origin.y+int(j/(pitch/4)),0,size.y-1);
+            int x=(origin.x>>2)+int(j%(pitch/4));
+            uint pos=planeBase(pl)/4+y*(size.x/4)+clamp(x,0,size.x/4-1);
+            uint word=a[mcReference+pos];
+            if(x<0)word=(word&255)*0x01010101u;
+            if(x>=size.x/4)word=(word>>24)*0x01010101u;
+            tx[haloBase(pl)/4+j]=int(word);
+        }
+    }
+    barrier();
+    [[unroll]] for(uint pl=0;pl<3;pl++){
+        uint uv=uint(pl!=0),n=side>>uv,pitch=wideTx()?(uv==0?40:24):uv==0?24:16;
+        ivec2 v=uv==0?2*mv:mv;
+        if(((v.x|v.y)&7)==0)continue;
+        uint left=haloBase(pl)+uint(((v.x>>3)-2)&3);
+        int coeff=(n==4?8:0)+(v.x&7);
+        uint start=(v.y&7)==0?2*n:0,stop=(v.y&7)==0?(n+2)*n:(n+5)*n;
+        for(uint j=start+lane;j<stop;j+=gl_WorkGroupSize.x){
+            uint at=left+(j>>findMSB(n))*pitch+(j&(n-1));
+            int sum=0;
+            if((v.x&7)==0)sum=haloSample(at+2)<<7;
+            else{
+                [[unroll]] for(int k=0;k<6;k++)sum+=tap(coeff,k)*haloSample(at+k);
+            }
+            lines[lineBase(pl,side)+j]=(sum+4)>>3;
+        }
+    }
+}
+int verticalMC(uint pl,uint side,uint i,ivec2 mv){
+    uint n=side>>uint(pl!=0),at=lineBase(pl,side)+i;
+    int phase=((pl==0?2:1)*mv.y)&7;
+    if(phase==0)return clamp((lines[at+2*n]+8)>>4,0,255);
+    int coeff=(n==4?8:0)+phase,sum=0;
+    [[unroll]] for(int k=0;k<6;k++)sum+=tap(coeff,k)*lines[at+k*n];
+    return clamp((sum+1024)>>11,0,255);
+}
+// AV1 compound predictors retain four fractional bits after round_0=3,
+// round_1=7. The common offset cancels in the signed representation.
+int compoundPixel(uint pl,uint side,uint i,uint pos,uint w,ivec2 mv){
+    ivec2 v=pl==0?2*mv:mv;
+    int dx=v.x&7,dy=v.y&7;
+    uint addr=pos+uint((v.y>>3)*int(w)+(v.x>>3));
+    if((dx|dy)==0)return int(routePixel(mcReference,addr))*16;
+    if(tapFilter==0){
+        uint k=uint(dx!=0),j=addr+uint(dy!=0)*w;
+        int t=(8-dx)*int(routePixel(mcReference,addr))+dx*int(routePixel(mcReference,addr+k));
+        int b=(8-dx)*int(routePixel(mcReference,j))+dx*int(routePixel(mcReference,j+k));
+        return ((8-dy)*t+dy*b+2)>>2;
+    }
+    uint at=lineBase(pl,side)+i,n=side>>uint(pl!=0);
+    if(dy==0)return lines[at+2*n];
+    int sum=0;
+    [[unroll]] for(int k=0;k<6;k++)sum+=tap(dy,k)*lines[at+k*n];
+    return (sum+64)>>7;
+}
+uint reconstructed(uint pos){return (a[current()+pos/4]>>(8*(pos&3)))&255;}
+shared uint edges[64],corner,chosen;
+shared uint modeCosts[7];
+shared uint uvEdges[64],uvCorner[2],uvChosen,uvCosts[5];
+int predictUV(uint mode,uint pl,uint n,uint i){
+    if(mode==0)return int(dcPred[pl]);
+    uint x=i%n,y=i/n,base=(pl-1)*32;
+    int l=int(uvEdges[base+y]),t=int(uvEdges[base+16+x]);
+    if(mode>=9 && mode<=11){
+        uint wt=n==16?Sm_Weights_Tx_16x16:n==8?Sm_Weights_Tx_8x8:Sm_Weights_Tx_4x4;
+        int wx=int(src[wt+x]),wy=int(src[wt+y]);
+        if(mode==10)return (wy*t+(256-wy)*int(uvEdges[base+n-1])+128)>>8;
+        if(mode==11)return (wx*l+(256-wx)*int(uvEdges[base+16+n-1])+128)>>8;
+        return (wx*l+(256-wx)*int(uvEdges[base+16+n-1])+wy*t+(256-wy)*int(uvEdges[base+n-1])+256)>>9;
+    }
+    int c=int(uvCorner[pl-1]),dl=abs(t-c),dt=abs(l-c),dc=abs(l+t-2*c);
+    return dl<=dt && dl<=dc?l:dt<=dc?t:c;
+}
+uint uvTxKind(uint uv){return uv==0?0u:uv==10?1u:uv==11?2u:3u;}
+int predictY(uint mode,uint n,uint i){
+    if(mode==0)return int(dcPred[0]);
+    uint x=i%n,y=i/n;
+    int l=int(edges[y]),t=int(edges[32+x]);
+    if(mode==1)return t;
+    if(mode==2)return l;
+    if(mode>=9 && mode<=11){
+        uint wt=n==32?Sm_Weights_Tx_32x32:n==16?Sm_Weights_Tx_16x16:n==8?Sm_Weights_Tx_8x8:Sm_Weights_Tx_4x4;
+        int wx=int(src[wt+x]),wy=int(src[wt+y]);
+        if(mode==10)return (wy*t+(256-wy)*int(edges[n-1])+128)>>8;
+        if(mode==11)return (wx*l+(256-wx)*int(edges[32+n-1])+128)>>8;
+        return (wx*l+(256-wx)*int(edges[32+n-1])+wy*t+(256-wy)*int(edges[n-1])+256)>>9;
+    }
+    int c=int(corner),dl=abs(t-c),dt=abs(l-c),dc=abs(l+t-2*c);
+    return dl<=dt && dl<=dc?l:dt<=dc?t:c;
+}
+const uint intraModes[7]=uint[](0,1,2,9,12,10,11);
+// The two edges use disjoint lanes. Each contributes one clipped
+// sample, independently of the causal order used by the entropy pass.
+void intraDC(uvec2 b,uint side,uint lane){
+    uint width=wideTx()?32:16,k=lane%(width*2);
+    uint plane=k<width?0:k<width*3/2?1:2,uv=uint(plane!=0);
+    uint n=side>>uv,j=k&((width>>uv)-1);
+    uvec2 local=tileLocal(b);
+    if(lane<7)modeCosts[lane]=0;
+    if(lane<5)uvCosts[lane]=0;
+    for(uint axis=lane/(2*width);axis<2;axis+=gl_WorkGroupSize.x/(2*width)){
+    if(plane==0 && j<n){
+        uint pos=(b.y*p.w+b.x)*8;
+        uint left=local.x!=0?reconstructed(pos-1):129;
+        uint top=local.y!=0?reconstructed(pos-p.w):127;
+        edges[axis*32+j]=axis==0?(local.x!=0?reconstructed(pos+j*p.w-1):local.y!=0?top:129)
+            :(local.y!=0?reconstructed(pos-p.w+j):local.x!=0?left:127);
+        if(lane==0 && axis==0)corner=local.x!=0 && local.y!=0?reconstructed(pos-p.w-1):local.x!=0?left:top;
+    }
+    if(j<n && local[axis]!=0){
+        uint w=p.w>>uv,pos=planeBase(plane)+(b.y*w+b.x)*(8>>uv);
+        atomicAdd(dcPred[plane],reconstructed(axis==0?pos+j*w-1:pos-w+j));
+    }
+    if(qualityPlus() && plane!=0 && j<n){
+        uint w=p.w>>1,pos=planeBase(plane)+(b.y*w+b.x)*4;
+        uint left=local.x!=0?reconstructed(pos-1):129;
+        uint top=local.y!=0?reconstructed(pos-w):127;
+        uint base=(plane-1)*32;
+        uvEdges[base+axis*16+j]=axis==0?(local.x!=0?reconstructed(pos+j*w-1):local.y!=0?top:129)
+            :(local.y!=0?reconstructed(pos-w+j):local.x!=0?left:127);
+        if(j==0 && axis==0)uvCorner[plane-1]=local.x!=0 && local.y!=0?reconstructed(pos-w-1):local.x!=0?left:top;
+    }
+    }
+    barrier();
+    if(lane<3){
+        uint count=(side>>uint(lane!=0))*(uint(local.x!=0)+uint(local.y!=0));
+        dcPred[lane]=count==0?128:(dcPred[lane]+count/2)/count;
+    }
+    barrier();
+    if(advanced()){
+        // Each aligned source word is shared by all predictors.
+        // Each partial sum fits 16 bits, including the full 16x16 SAD.
+        uvec3 sum=uvec3(0);
+        uvec2 sExtra=uvec2(0);
+        for(uint j=lane;j<side*side/4;j+=gl_WorkGroupSize.x){
+            uint pos=(b.y*8+4*j/side)*(p.w/4)+2*b.x+j%(side/4);
+            uint word=src[SRC+pos];
+            [[unroll]] for(uint k=0;k<4;k++){
+                int px=int((word>>(8*k))&255);
+                uint i=4*j+k;
+                sum.x+=uint(abs(px-predictY(0,side,i)))+(uint(abs(px-predictY(1,side,i)))<<16);
+                sum.y+=uint(abs(px-predictY(2,side,i)))+(uint(abs(px-predictY(9,side,i)))<<16);
+                sum.z+=uint(abs(px-predictY(12,side,i)));
+                if(phase9()){
+                    sExtra.x+=uint(abs(px-predictY(10,side,i)));
+                    sExtra.y+=uint(abs(px-predictY(11,side,i)));
+                }
+            }
+        }
+        if(wideTx()){
+            atomicAdd(modeCosts[0],sum.x&65535);atomicAdd(modeCosts[1],sum.x>>16);
+            atomicAdd(modeCosts[2],sum.y&65535);atomicAdd(modeCosts[3],sum.y>>16);
+            atomicAdd(modeCosts[4],sum.z);
+        }else{
+            tx[lane]=int(sum.x);tx[lane+64]=int(sum.y);tx[lane+128]=int(sum.z);
+            barrier();
+            if(lane<24){
+                uint total=0;
+                for(uint i=lane%8;i<gl_WorkGroupSize.x;i+=8)total+=uint(tx[64*(lane/8)+i]);
+                tx[64*(lane/8)+lane%8]=int(total);
+            }
+            barrier();
+            if(lane<5){
+                uint total=0;
+                [[unroll]] for(uint i=0;i<8;i++)total+=uint(tx[64*(lane/2)+i]);
+                modeCosts[lane]=(total>>(16*(lane&1)))&65535;
+            }
+        }
+        if(phase9()){
+            atomicAdd(modeCosts[5],sExtra.x);
+            atomicAdd(modeCosts[6],sExtra.y);
+        }
+        barrier();
+    }
+    if(qualityPlus() && advanced()){
+        uint cn=side/2,carea=cn*cn;
+        uvec3 usum=uvec3(0);
+        uvec2 vsum=uvec2(0);
+        for(uint p2=1;p2<=2;p2++){
+            uint w2=p.w>>1;
+            for(uint j=lane;j<carea/4;j+=gl_WorkGroupSize.x){
+                uint pos=planeBase(p2)/4+(b.y*4+4*j/cn)*(w2/4)+b.x+j%(cn/4);
+                uint word=src[SRC+pos];
+                [[unroll]] for(uint k=0;k<4;k++){
+                    int px=int((word>>(8*k))&255);
+                    uint i=4*j+k;
+                    usum.x+=uint(abs(px-predictUV(0,p2,cn,i)));
+                    usum.y+=uint(abs(px-predictUV(9,p2,cn,i)));
+                    usum.z+=uint(abs(px-predictUV(12,p2,cn,i)));
+                    if(phase9()){
+                        vsum.x+=uint(abs(px-predictUV(10,p2,cn,i)));
+                        vsum.y+=uint(abs(px-predictUV(11,p2,cn,i)));
+                    }
+                }
+            }
+        }
+        atomicAdd(uvCosts[0],usum.x);
+        atomicAdd(uvCosts[1],usum.y);
+        atomicAdd(uvCosts[2],usum.z);
+        if(phase9()){
+            atomicAdd(uvCosts[3],vsum.x);
+            atomicAdd(uvCosts[4],vsum.y);
+        }
+        barrier();
+    }
+    if(lane==0){
+        uint best=0;
+        uint nModes=phase9()?7u:5u;
+        for(uint i=1;i<nModes;i++)if(modeCosts[i]+(i<=2?side*2:side)<modeCosts[best])best=i;
+        chosen=local==uvec2(0)?0:intraModes[best];
+        uvChosen=0;
+        if(qualityPlus() && local!=uvec2(0)){
+            uint ub=0;
+            if(uvCosts[1]+side<uvCosts[ub])ub=1;
+            if(uvCosts[2]+side<uvCosts[ub])ub=2;
+            if(phase9()){
+                if(uvCosts[3]+side<uvCosts[ub])ub=3;
+                if(uvCosts[4]+side<uvCosts[ub])ub=4;
+            }
+            uvChosen=ub==0?0:ub==1?9:ub==2?12:ub==3?10:11;
+        }
+        a[INTRA+cell(b)]=(chosen+1)|(uvChosen<<8);
+    }
+}
+#include "solo_axes.glsl"
+// Phase 7B hook. e = TL, TR, BL, BR squared residual energy (sample units).
+shared uint energy[4],txKind;
+uint chooseTxType(uvec4 e,uint side,bool isInter,uint mode,uint idx){
+    if(jevV2!=0){
+        uint total=e.x+e.y+e.z+e.w;
+        ivec4 x=ivec4(e*255/max(total,1u));
+        ivec4 y=ivec4(findMSB(total+1)*10,qp(),side*8,isInter?255:min(mode*32,254u));
+        uint pick=0,r=2635120+14*(idx/4);
+        bool trace=p.trace!=0 && (idx&3)==0;
+        int best=-2147483647;
+        [[unroll]] for(uint k=0;k<5;k++){
+            int score=jevScore2(4+k,x,y);
+            if(trace)h[r+8+k]=uint(score);
+            if((!isInter || k!=4) && score>best){best=score;pick=k;}
+        }
+        if(trace){
+            for(uint j=0;j<4;j++){h[r+j]=uint(x[j]);h[r+4+j]=uint(y[j]);}
+            h[r+13]=1+pick;
+        }
+        return pick;
+    }
+    uint ratio=isInter?(p.flags>>25):3;
+    uint bottom=e.z+e.w,top=e.x+e.y,right=e.y+e.w,left=e.x+e.z;
+    uint step=src[Ac_Qlookup+qp()];
+    if(bottom+top<step*step*side/8)return 0;
+    return uint(bottom>(!isInter && mode==1?2:ratio)*top)
+         | (uint(right>(!isInter && mode==2?2:ratio)*left)<<1);
+}
+void transform(uint id,uint lane){
+    uvec2 b;
+    bool isInter=stageID>=13 && stageID!=19;
+    if(isInter){
+        if(stageID==18){
+            uint k=gl_WorkGroupID.y;
+            b=job(a[CHILD_JOBS+id])+uvec2(k&1,k>>1);
+        }else b=job(stageID==17?a[WIDE_JOBS+id]:id);
+        if(stageID==13 && routed() && a[ROUTE+cell(b)]!=2)return;
+        if(a[INTRA+cell(b)]!=0)return;
+    }else if(stageID==19){
+        b=job(a[WIDE_JOBS+id]);
+        uvec2 pos=tileLocal(b)/2;
+        if(pos.x+pos.y+1!=p.stage)return;
+    }else if(inter())b=job(a[LISTS+768*(p.stage-1)+id]);
+    else{
+        uint tileID=id/(4*th()),row=id%(4*th());
+        uvec2 tile=uvec2(tileID%tileCols(),tileID/tileCols());
+        uvec2 origin=tileOrigin(tile),end=tileOrigin(tile+1);
+        uint y=origin.y+row*2;
+        // A 32x32 reads one more 16x16 neighbour along each axis.
+        // Encode at diagonal x+y+1 before either successor at x+y+2.
+        uint diagonal=p.stage;
+        if(y>=min(end.y,p.height/8) || row>diagonal)return;
+        uint x=(diagonal-row)*(y+1==p.height/8?1:2);
+        if(x+origin.x>=end.x)return;
+        b=uvec2(origin.x+x,y);
+        if(coded32()){
+            bool big=span(b)==2 && a[ROUTE+cell(b)]==4;
+            if(big)return;
+        }
+    }
+    uint idx=cell(b),side=wideTx()?32:stageID==13?16:(stageID==14 || stageID==18)?8:span(b)*8,area=side*side;
+    bool pair=compoundEnable!=0 && isInter && refId(idx)==2;
+    mcReference=isInter && refId(idx)==1?GOLDEN:previous();
+    ivec2 mv=unpackMV(a[MV+idx]);
+    if(teacher() && stageID==17)mv=unpackMV(a[CONSENSUS+a[WIDE_JOBS+id]]);
+    if(lane==0){lastY=0;prevY=0;txKind=0;}
+    if((multiTx==1 || (multiTx==2 && !isInter)) && lane<4)energy[lane]=0;
+    if(lane<3){
+        ends[lane]=0;
+        dcPred[lane]=0;
+    }
+    if(!isInter){barrier();intraDC(b,side,lane);}
+    if(pair){
+        mcReference=GOLDEN;
+        ivec2 gmv=unpackMV(a[MV2+idx]);
+        if(tapFilter!=0 && ((gmv.x|gmv.y)&7)!=0)horizontalMC(b,side,gmv,lane);
+        barrier();
+        for(uint j=lane;j<area*3/2;j+=gl_WorkGroupSize.x){
+            uint pl=j<area?0:1+uint(j>=area+area/4),uv=uint(pl!=0);
+            uint n=side>>uv,i=j&(n*n-1),w=p.w>>uv;
+            uint pos=planeBase(pl)+(b.y*(8>>uv)+i/n)*w+b.x*(8>>uv)+i%n;
+            prediction[j]=compoundPixel(pl,side,i,pos,w,gmv);
+        }
+        barrier();
+        mcReference=previous();
+    }
+    bool useTaps=isInter && tapFilter!=0 && ((mv.x|mv.y)&7)!=0;
+    if(useTaps)horizontalMC(b,side,mv,lane);
+    barrier();
+    for(uint j=4*lane;j<area*3/2;j+=4*gl_WorkGroupSize.x){
+        uint pl=j<area?0:1+uint(j>=area+area/4),uv=uint(pl!=0);
+        uint n=side>>uv,i=j&(n*n-1);
+        uvec2 xy=b*(8>>uv)+uvec2(i&(n-1),i>>findMSB(n));
+        uint w=p.w>>uv,pos=planeBase(pl)+xy.y*w+xy.x;
+        uint pixels=src[SRC+pos/4],pred=dcPred[pl]*0x01010101u;
+        ivec2 v=uv==0?2*mv:mv;
+        bool planeTaps=useTaps && ((v.x|v.y)&7)!=0;
+        if(isInter && !pair && !planeTaps){
+            uint addr=pos+uint((v.y>>3)*int(w)+(v.x>>3));
+            pred=bilinear(addr,w,uint(v.x&7),uint(v.y&7));
+        }
+        uint sumSq=0;
+        [[unroll]] for(uint k=0;k<4;k++){
+            int px=pair?clamp((prediction[j+k]+compoundPixel(pl,side,i+k,pos+k,w,mv)+16)>>5,0,255):
+                   planeTaps?verticalMC(pl,side,i+k,mv):int((pred>>(8*k))&255);
+            if(!isInter)px=pl==0?predictY(chosen,side,i+k):qualityPlus()?predictUV(uvChosen,pl,n,i+k):int(dcPred[pl]);
+            if((multiTx==1 || (multiTx==2 && !isInter)) && !wideTx() && pl==0){
+                int r=int((pixels>>(8*k))&255)-px;
+                sumSq+=uint(r*r);
+            }
+            prediction[j+k]=px;
+            tx[j+k]=(int((pixels>>(8*k))&255)-px)*4;
+        }
+        if((multiTx==1 || (multiTx==2 && !isInter)) && !wideTx() && pl==0)
+            atomicAdd(energy[uint((i&(side-1))>=side/2)+2*uint(i>=area/2)],sumSq);
+    }
+    barrier();
+    // The 32-point forward column uses shift 4, inverse row shift 2.
+    uint plane=lane<side?0:lane<side+side/2?1:2;
+    uint n=side>>uint(plane!=0),line=lane&(n-1);
+    uint off=plane==0?0:area+(plane-1)*(area/4);
+    bool valid=lane<2*side;
+    if((multiTx==1 || (multiTx==2 && !isInter)) && !wideTx()){
+        if(lane==0)txKind=chooseTxType(uvec4(energy[0],energy[1],energy[2],energy[3]),side,isInter,isInter?0:chosen,idx);
+        barrier();
+    }
+    // A zero luma EOB implies DCT_DCT for inter chroma. Delay its only
+    // forward transform until the final (post-trim) luma EOB is known.
+    bool serial=multiTx!=0 && isInter && txKind!=0;
+    for(uint pass=0;pass<=(serial?1u:0u);pass++){
+    uint kind=plane==0?txKind:isInter?(ends[0]!=0?txKind:0):(qualityPlus()?uvTxKind(uvChosen):0u);
+    bool activeLine=valid && (!serial || uint(plane!=0)==pass);
+    if(activeLine)forwardColumn(off,line,n,kind);
+    barrier();
+    if(activeLine)forwardRow(off,line,n,kind);
+    barrier();
+    bool trim=qualityMode() && (side==16 || (phase9() && side==32));
+    uint q=aq()?uint(int(qp())+4*qOffset(idx/64)):qp();
+    int dc=int(src[Dc_Qlookup+q]),ac=int(src[Ac_Qlookup+q]);
+    for(uint j=lane+(pass==1?area:0);j<(serial && pass==0?area:area*3/2);j+=gl_WorkGroupSize.x){
+        uint pl=j<area?0:1+uint(j>=area+area/4),dim=pl==0?side:side/2;
+        uint pos=j&(dim*dim-1),rank=src[(dim==32?Inv_Scan_32x32:dim==16?Inv_Scan_16x16:dim==8?Inv_Scan_8x8:Inv_Scan_4x4)+pos];
+        int value=tx[j]*(dim==32?2:1),step=pos==0?dc:ac;
+        // A late isolated coefficient also costs all preceding zero symbols.
+        int zone=int(pos==0?min(deadzone(),48u):deadzone())+(pl==0?0:16);
+        if(pl==0 && p.kbps!=0){
+            if(qualityPlus()){
+                zone+=rank>=96?40:rank>=48?24:rank>=24?10:rank>=12?2:rank<6?-18:-10;
+                if(!isInter && rank>=24)zone-=int(255-qp())/16;
+            }else{
+                zone+=rank>=96?96:rank>=48?64:rank>=24?36:rank>=12?18:rank<6?-14:-8;
+                if(balanced())zone-=rank>=24?16:rank>=12?8:3;
+                // Retain more mid-band detail for the large-transform path.
+                if(coded32() && balanced()){
+                    if(dim==16 && rank>=12)zone-=12;
+                    if(dim==32 && rank>=24)zone-=20;
+                }
+                if(!isInter && rank>=24)zone-=int(255-qp())/12;
+            }
+        }
+        if(perceptual() && pl==0 && rank>=12)zone+=qOffset(idx/64)*(rank>=32?5:2);
+        if(trim && pl!=0 && pos!=0)zone+=balanced()?10:100;
+        uint limit=p.limit*dim*dim/64;
+        if(p.kbps!=0 && dim==16)limit=min(limit,inter()?(qualityPlus()?224u:128u):256u-qp()*3/4);
+        // TX_32X32 uses the full 32-stride scan and a dequant shift
+        // of one. Keep EOB below 1024 for the packed ten-bit field.
+        if(dim==32)limit=min(limit,p.kbps!=0?(isInter?384u:640u):1023u);
+        int level=abs(value)*64<zone*step || rank>=limit?0:sign(value)*((abs(value)+step/2)/step);
+        if(level!=0){
+            if(trim && pl==0){
+                // Rank is unique. The smaller of each arriving entry and
+                // its atomic predecessor contributes to the runner-up.
+                bool weak=rank>=20 && abs(level)==1 && abs(value)*64<(zone+15)*step;
+                uint e=((rank+1)<<11)|(uint(weak)<<10)|pos;
+                uint old=atomicMax(lastY,e);
+                atomicMax(prevY,min(old,e)>>11);
+            }else atomicMax(ends[pl],rank+1);
+        }
+        a[COEFF+idx*96+j]=uint(level);
+        tx[j]=clamp(sign(level)*((abs(level)*step)>>int(dim==32)),-32768,32767);
+    }
+    barrier();
+    if(trim && pass==0){
+        if(lane==0){
+            uint end=lastY>>11;
+            if((lastY&1024)!=0 && end>=prevY+6){
+                uint j=lastY&1023;
+                a[COEFF+idx*96+j]=0;
+                tx[j]=0;
+                end=prevY;
+            }
+            ends[0]=end;
+        }
+        barrier();
+    }
+    }
+    uint kind=plane==0?txKind:isInter?(ends[0]!=0?txKind:0):(qualityPlus()?uvTxKind(uvChosen):0u);
+    if(multiTx!=0 && lane==0)a[TX_TYPE+idx]=ends[0]==0?0:txKind;
+    bool residual=(ends[0]|ends[1]|ends[2])!=0;
+    if(valid && residual)inverseRow(off,line,n,kind);
+    barrier();
+    if(valid && residual)inverseColumn(off,line,n,kind);
+    if(lane==0)a[EOB+idx]=ends[0]|(ends[1]<<10)|(ends[2]<<20);
+    barrier();
+    for(uint j=4*lane;j<area*3/2;j+=4*gl_WorkGroupSize.x){
+        uint pl=j<area?0:1+uint(j>=area+area/4),uv=uint(pl!=0);
+        uint dim=side>>uv,i=j&(dim*dim-1);
+        uvec2 xy=b*(8>>uv)+uvec2(i&(dim-1),i>>findMSB(dim));
+        uint pos=(planeBase(pl)+xy.y*(p.w>>uv)+xy.x)/4;
+        uint word=uint(tx[j])|(uint(tx[j+1])<<8)|(uint(tx[j+2])<<16)|(uint(tx[j+3])<<24);
+        if(!residual)word=uint(prediction[j])|(uint(prediction[j+1])<<8)|(uint(prediction[j+2])<<16)|(uint(prediction[j+3])<<24);
+        // Teacher measures actual reconstructed YUV SSE and an explicit
+        // length estimate for each quantized coefficient and leaf header.
+        if(teacher() && (stageID==17 || stageID==18 || (stageID==13 && p.stage==1))){
+            uint jobID=b.y/2*(p.w/16)+b.x/2;
+            uint r=recordAt(jobID)+(stageID==13?31:stageID==17?32:33);
+            uint sse=0,rate=0,pixels=src[SRC+pos];
+            for(uint k=0;k<4;k++){
+                int d=int((word>>(8*k))&255)-int((pixels>>(8*k))&255);
+                sse+=uint(d*d);
+                int level=abs(int(a[COEFF+idx*96+j+k]));
+                if(level!=0)rate+=uint(3+2*findMSB(level));
+            }
+            if(j==0)rate+=uint(5+findMSB(1+abs(mv.x))+findMSB(1+abs(mv.y)))+
+                (ends[0]+ends[1]+ends[2]+3)/4;
+            atomicAdd(h[r],sse);atomicAdd(h[r+5],rate);
+        }
+        a[current()+pos]=word;
+        if(p.trace!=0 && !filters())h[RECON+pos]=word;
+    }
+}
+

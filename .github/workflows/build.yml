@@ -1,0 +1,39 @@
+name: Solo GPU AV1 CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install build & shader tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ libvulkan-dev glslc spirv-tools
+      - name: Generate AV1 tables & compile/validate SPIR-V + CLI
+        run: bash tools/build_solo.sh --rebuild-shaders
+      - name: Build shared C-ABI core library
+        run: bash tools/build_solo_core.sh
+      - name: Check bash script syntax & Python imports
+        run: |
+          bash -n tools/build_solo.sh tools/build_solo_core.sh tools/build_obs_solo.sh tools/build_ffmpeg_solo.sh tools/ffmpeg_solo.sh tools/solo_linux_test.sh
+          python3 -I -B -c "import sys; sys.path.insert(0,'tools'); import solo_common, check_solo_edges, check_solo, pattern, solo_memory, pace_solo, solo_trace, solo_linux_test"
+
+  build-windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Verify Python tooling & table/model integrity
+        run: |
+          python -c "import sys, json, hashlib, pathlib; m=json.loads(pathlib.Path('models/solo-v2-jev-v2.json').read_text()); d=m.pop('sha256'); assert hashlib.sha256(json.dumps(m,sort_keys=True,separators=(',',':')).encode()).hexdigest()==d; print('Jev v2 model SHA-256 OK')"
+          python -c "import sys; sys.path.insert(0,'tools'); import solo_table_inputs; t=solo_table_inputs.load_tables(); assert len(t)>20; print('AV1 tables snapshot OK:', len(t))"
