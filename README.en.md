@@ -49,8 +49,8 @@ Any GPU capable of Vulkan Compute—including older generations without hardware
 | **NVIDIA GeForce RTX 3060** | Linux | **289.7 fps** (3.36 ms) | **373.3 fps** (2.62 ms) | 727.8 fps | 925.4 fps | Comfortable 1080p60 |
 | **AMD Radeon RX 6700 XT** | Linux | **251.9 fps** (3.26 ms) | **290.7 fps** (2.62 ms) | 350.1 fps | 335.1 fps | Reference run while VRChat was active |
 | **NVIDIA GeForce GTX 1070 Ti** | Windows | **173.2 fps** (5.49 ms) | — | 286.9 fps | — | Comfortable 1080p60 on Pascal |
-| **NVIDIA GeForce RTX 2060 SUPER** | Linux | **160.8 fps** (6.09 ms) | **216.9 fps** (4.54 ms) | 155.8 fps | 456.5 fps | Comfortable 1080p60 |
-| **NVIDIA GeForce GTX 1650** | Linux | **103.0 fps** (9.58 ms) | **153.9 fps** (6.46 ms) | 186.5 fps | 273.7 fps | Exceeds 1080p60 even on entry-level GPU |
+| **NVIDIA GeForce RTX 2060 SUPER** | Linux | **160.8 fps** (6.09 ms) | **216.9 fps** (4.54 ms) | 155.8 fps | 456.5 fps | Reference run on open-source Mesa NVK driver |
+| **NVIDIA GeForce GTX 1650** | Linux | **103.0 fps** (9.58 ms) | **153.9 fps** (6.46 ms) | 186.5 fps | 273.7 fps | Reference run on open-source Mesa NVK driver (>1080p60 even on entry-level GPU) |
 | **AMD Radeon Integrated GPU (2-CU iGPU)** | Windows | 50.5 – 52.7 fps (real) | **98.0 – 103.0 fps** (real) | 113.3 fps (real) | — | Real-time 720p60 capable |
 
 ### 3. Quality Results (1080p60, 8 Mbps, 180 Frames, 2 Real-World Clips)
