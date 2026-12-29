@@ -111,8 +111,8 @@ def main():
     if args.yuv:
         args.yuv = args.yuv.resolve(strict=True)
         if not (64 <= args.width <= 1920 and args.width%64 == 0 and
-                8 <= args.height <= 1088 and args.height%8 == 0):
-            parser.error('expected width 64..1920 step 64 and height 8..1088 step 8')
+                8 <= args.height <= 1088 and args.height%2 == 0):
+            parser.error('expected width 64..1920 step 64 and height 8..1088 even')
         count = min(args.frames, args.yuv.stat().st_size//(args.width*args.height*3//2))
         if count < 2:
             parser.error('need at least two complete I420 frames')

@@ -1,8 +1,8 @@
 // Native-depth samples occupy one uint per pixel. Motion search also uses
 // an 8-bit luma pyramid so SAD costs and the trained thresholds stay in scale.
 const uint SURFACE=1920*1088*3,NATIVE=232u<<18;
-uint nativeCurrent(){return NATIVE+SURFACE*(p.frame&1);}
-uint nativePrevious(){return NATIVE+SURFACE*(1-(p.frame&1));}
+uint nativeCurrent(){return NATIVE+SURFACE*(1u-surfaceParity());}
+uint nativePrevious(){return NATIVE+SURFACE*surfaceParity();}
 const uint nativeGolden=NATIVE+2*SURFACE,nativeScratch=NATIVE+3*SURFACE;
 uint sx(uint pl){return pl==0?0:SSX;}
 uint sy(uint pl){return pl==0?0:SSY;}

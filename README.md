@@ -31,7 +31,7 @@
 
 > 各数値は Vulkan Compute 単体（専用ハードウェアエンコーダ不使用）での実測値です。テスト条件（実写 1080p60 / 合成テスト `pattern.py` / 世代フラグ）の違いを明記しています。
 
-### 1. 最新主力設定（Phase 11: `quality` / `SOLO_FLAGS=8356593575`）
+### 1. 最新主力設定（Phase 11: `quality` / `SOLO_FLAGS=106248667627495`。数値は `8356593575` で測定。既定は全 16×16 探索（VMAF +0.2 / fps −4%）に加え、フィルター切替マージン step/16 とデブロック ×5/4（VMAF +0.04/+0.02・fps 同等）、範囲コーダの CDF アダプタ 4 並列化（bit 45・ビット一致・fps +5〜6%）、動き場パスを 3 本に省略（bit 46・fps +2%））
 
 | GPU | OS | 解像度・ビットレート | 素材 | 速度 (fps) | 60 Hz 入力時の 1 枚の往復 (中央値) | 60 Hz リアルタイム (600f) |
 |---|---|---|---|---:|---:|---|
@@ -164,7 +164,7 @@ anygpuav1/
 
 | プリセット | `SOLO_FLAGS` | 推奨用途 |
 |---|---:|---|
-| **`quality`**（既定） | `8356593575` | 単体 GPU 全般（Phase 11・最高画質） |
+| **`quality`**（既定） | `106248667627495` | 単体 GPU 全般（Phase 11 + 全 16×16 探索・最高画質） |
 | **`10`** | `4061626279` | 前の主力（Phase 10） |
 | **`9`** | `1914142631` | 旧主力（Phase 9） |
 | **`balanced`** | `303529895` | 2-CU 級 iGPU の 720p60 厳密 0-late や省負荷重視（Phase 8A + 均等タイル） |
@@ -189,7 +189,7 @@ pwsh -NoProfile -File tools/build_solo.ps1
 
 # 2. テスト映像を生成してエンコード実行 (1080p60 / 8 Mbps / Phase 11)
 python tools/pattern.py --raw-yuv build/test.yuv
-$env:SOLO_FLAGS='8356593575'
+$env:SOLO_FLAGS='106248667627495'
 $env:SOLO_KBPS='8000'
 .\build\solo.exe build\test.yuv build\out.ivf 1920 1080 120 0 160 build\timing 64 0 120 56
 

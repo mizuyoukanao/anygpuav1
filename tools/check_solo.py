@@ -1,7 +1,7 @@
 """Verify the standalone GPU encoder. The timed process never loads a CPU codec."""
 import argparse,csv,os,random,re,statistics as st,subprocess as sp,uuid,math,json
 from pathlib import Path
-from solo_common import solo_exe,input_clip,quality_means,save,sha,payload,evaluate,tile_grid
+from solo_common import solo_exe,input_clip,quality_means,save,sha,payload,evaluate,tile_grid,arf_ops
 
 def percentile(rows,p):
     return sorted(rows)[math.ceil(len(rows)*p)-1]
@@ -65,7 +65,8 @@ def main():
         results['devices'][device]=re.search('device=(.*)',r.stdout)[1]
         if trace:(folder/f'd{device}.validation.txt').write_text(r.stdout,encoding='utf8')
         digest,packets=payload(ivf)
-        if [p[0] for p in packets]!=list(range(n)):raise ValueError('packet count/PTS')
+        expected=[f for f,kind in arf_ops(n,args.gop,bool(args.flags>>35&1))]
+        if [p[0] for p in packets]!=expected:raise ValueError('packet count/PTS')
         if results.setdefault('payload',digest)!=digest:raise ValueError('changed GPU payload')
         if results.setdefault('ivf_sha256',sha(ivf))!=sha(ivf):raise ValueError('changed IVF')
         size=sum(p[1] for p in packets)

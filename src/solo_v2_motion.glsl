@@ -36,6 +36,10 @@ void propagate(uint id,uint lane){
         else if(valid && all(greaterThanEqual(nb,ivec2(0))) && all(lessThanEqual(nb+2,ivec2(p.w,p.height)/8))){
             uint at=cell(uvec2(nb));
             c=uvec2(a[MV+at],a[REF_ID+at]+1);
+            // A compound neighbour's first vector references LAST; the second
+            // vector has no slot in this single-reference field. The block's
+            // own candidate (k==0) keeps its compound state.
+            if(k!=0 && c.y==3)c.y=1;
         }
         cand[base8+k]=c;
     }
@@ -61,22 +65,23 @@ void propagate(uint id,uint lane){
     if(lane%32==0 && valid){
         k=winners[half2]&7;
         a[MV+idx]=cand[base8+k].x;a[REF_ID+idx]=cand[base8+k].y-1;
-        a[FILTER+idx+1]=quadCost[lane+4*k];
+        a[QUADCOST+idx]=quadCost[lane+4*k];
     }
 }
-shared uint halo[stageID==20?105:1],source[stageID==20?64:1];
+shared uint halo[stageID==20?105:1],source[stageID==20?64:1],softAcross[stageID==20?120:1];
 shared int across[stageID==20?120:1];
-shared uvec3 sums[stageID==20?64:1];
+shared uvec4 sums[stageID==20?64:1];
 void decide(uint id,uint lane){
     uvec2 b=job(id);
     uint idx=cell(b),step=src[Ac_Qlookup+qp()];
     ivec2 xy=ivec2(b)*8,size=ivec2(p.w,p.height);
     uvec2 own=uvec2(a[MV+idx],a[REF_ID+idx]);
-    uint cost=a[FILTER+idx+1],sharp=0;
+    uint cost=a[QUADCOST+idx],filterKind=0;
     ivec2 v=unpackMV(own.x);
     source[lane]=SOURCE_WORD(SRC+(uint(xy.y)+lane/4)*(p.w/4)+uint(xy.x)/4+lane%4);
     // Residuals this small vanish in the quantizer with either filter.
-    if(!lowLatency() && cost>=step/2 && ((v.x|v.y)&3)!=0){
+    // Experiment bit 4: trial every subpel block, not only the costly ones.
+    if(!lowLatency() && ((featureFlags2&16u)!=0 || cost>=step/2) && ((v.x|v.y)&3)!=0){
         // SAD of both filters on every other column of the middle rows.
         uint from=own.y==1?GOLDEN:previous();
         ivec2 at=xy+ivec2(0,4)+(v>>2)-3;
@@ -88,8 +93,10 @@ void decide(uint id,uint lane){
             halo[j]=word;
         }
         ivec2 phase=2*(v&3);
-        uvec4 h=uvec4(polishTaps(phase.x,false),polishTaps(phase.x,true));
-        uvec4 t=uvec4(polishTaps(phase.y,false),polishTaps(phase.y,true));
+        uvec4 h=uvec4(polishTaps(phase.x,0u),polishTaps(phase.x,2u));
+        uvec2 hs=polishTaps(phase.x,1u);
+        uvec4 t=uvec4(polishTaps(phase.y,0u),polishTaps(phase.y,2u));
+        uvec2 ts=polishTaps(phase.y,1u);
         barrier();
         for(uint j=lane;j<120;j+=64){
             uint at4=uint(at.x&3)+2*(j&7),w=(j>>3)*7+(at4>>2),k=8*(at4&3);
@@ -97,31 +104,38 @@ void decide(uint id,uint lane){
             if(k!=0){w0=(w0>>k)|(w1<<(32-k));w1=(w1>>k)|(w2<<(32-k));}
             int regular=(filterEight(w0,w1,h.xy)+2)>>2,crisp=(filterEight(w0,w1,h.zw)+2)>>2;
             across[j]=(regular&65535)|(crisp<<16);
+            if(smoothOn())softAcross[j]=uint((filterEight(w0,w1,hs)+2)>>2)&65535;
         }
         barrier();
         ivec2 sum=ivec2(0);
+        int softSum=0;
         [[unroll]] for(int k=0;k<8;k++){
             int word=across[lane+8*k],s=8*(k&3);
             sum+=ivec2(bitfieldExtract(int(t[k>>2]),s,8)*bitfieldExtract(word,0,16),bitfieldExtract(int(t[2+(k>>2)]),s,8)*(word>>16));
+            if(smoothOn())softSum+=bitfieldExtract(int(ts[k>>2]),s,8)*int(softAcross[lane+8*k]);
         }
         uint x=2*(lane&7);
         int px=int((source[(4+(lane>>3))*4+(x>>2)]>>(8*(x&3)))&255);
-        sums[lane]=uvec3(abs(clamp((sum+512)>>10,ivec2(0),ivec2(255))-px),0);
+        uint softErr=smoothOn()?uint(abs(clamp((softSum+512)>>10,0,255)-px)):0;
+        sums[lane]=uvec4(abs(clamp((sum+512)>>10,ivec2(0),ivec2(255))-px),softErr,0);
         barrier();
         if(lane<8){
-            uvec3 line=uvec3(0);
+            uvec4 line=uvec4(0);
             [[unroll]] for(uint i=0;i<64;i+=8)line+=sums[lane+i];
             sums[lane]=line;
         }
         barrier();
-        uvec3 total=uvec3(0);
+        uvec4 total=uvec4(0);
         [[unroll]] for(uint i=0;i<8;i++)total+=sums[i];
         total*=4;
-        sharp=uint(total.y+step*3/32<total.x);
+        // Experiment bit 5: tighter switch margin lets SHARP win more often.
+        uint margin=(featureFlags2&32u)!=0?step/16:step*3/32;
+        filterKind=(total.y+margin<total.x)?2u:0u;
         cost=min(total.x,total.y);
+        if(smoothOn() && total.z+margin<cost){filterKind=1;cost=total.z;}
         barrier();
     }
-    if(lane==0){a[FILTER+idx]=sharp;}
+    if(lane==0){a[FILTER+idx]=filterKind;}
     if(cost<=1024)return;
     // Intra test on every other row and column with the causal source edges.
     uvec2 local=tileLocal(b);
@@ -132,16 +146,16 @@ void decide(uint id,uint lane){
     uint sum=0,cnt=8*(uint(local.x!=0)+uint(local.y!=0));
     [[unroll]] for(uint i=0;i<8;i++)sum+=quadCost[i*9];
     int dc=cnt!=0?int((sum+cnt/2)/cnt):128;
-    sums[lane]=uvec3(abs(ivec3(dc,l,u)-int((source[4*y+(x>>2)]>>(8*(x&3)))&255)));
+    sums[lane]=uvec4(abs(ivec3(dc,l,u)-int((source[4*y+(x>>2)]>>(8*(x&3)))&255)),0);
     barrier();
     if(lane<8){
-        uvec3 line=sums[lane];
+        uvec4 line=sums[lane];
         [[unroll]] for(uint i=8;i<64;i+=8)line+=sums[lane+i];
         sums[lane]=line;
     }
     barrier();
     if(lane!=0)return;
-    uvec3 total=uvec3(0);
+    uvec4 total=uvec4(0);
     for(uint i=0;i<8;i++)total+=sums[i];
     uint best=min(total.x,min(total.y,total.z))*4;
     if(best*3/2+512<cost){

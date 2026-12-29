@@ -10,9 +10,27 @@ extern "C" {
 
 /* Verified Solo GPU AV1 preset flag masks (64-bit; every mask up to Phase 10 fits in 32 bits) */
 #define SOLO_FLAGS_PHASE11  8356593575ull /* Phase 11: propagated motion field, switchable SHARP filter, parallel tokens */
+#define SOLO_FLAGS_EXPERIMENT 226492504u /* optional Phase 11 additions: compound (23), TX set (24/27), perceptual AQ (26), thorough ME (6), lambda (3), key offset (4) */
 #define SOLO_FLAGS_PHASE10   4061626279u /* Phase 10: context-aware RD quantizer, layered quality, donor-tile CDFs */
 #define SOLO_FLAGS_PHASE9    1914142631u /* Phase 9: unlocked 256px ME, 7-mode Intra, 5-mode Chroma, proj GOLDEN, Wave64 CDEF */
-#define SOLO_FLAGS_QUALITY   SOLO_FLAGS_PHASE11
+#define SOLO_FLAGS_EXPERIMENT_ME 64ull /* Phase 11 thorough ME: dense search on every 16x16 block (+0.2 VMAF, -4% fps) */
+#define SOLO_FLAGS_EXPERIMENT_SMOOTH (1ull << 33) /* Phase 11 experiment: EIGHTTAP_SMOOTH as the third switchable interpolation filter */
+#define SOLO_FLAGS_EXPERIMENT_RC (1ull << 34) /* Phase 11 experiment: add the cumulative debt term to the windowed GOP-q step */
+#define SOLO_FLAGS_EXPERIMENT_ARF (1ull << 35) /* Phase 11 experiment: hidden alt-ref frame every 16 frames of a GOP */
+#define SOLO_FLAGS_EXPERIMENT_FILTER_GATE (1ull << 36) /* Phase 11 experiment: regular/sharp filter trial on every subpel block */
+#define SOLO_FLAGS_EXPERIMENT_FILTER_MARGIN (1ull << 37) /* Phase 11 experiment: filter switch margin step/16 instead of 3*step/32 */
+#define SOLO_FLAGS_EXPERIMENT_DB_WEAK (1ull << 38) /* Phase 11 experiment: deblock level *3/4 */
+#define SOLO_FLAGS_EXPERIMENT_DB_STRONG (1ull << 39) /* Phase 11 experiment: deblock level *5/4 */
+#define SOLO_FLAGS_EXPERIMENT_INTRA (1ull << 40) /* Phase 11 experiment: stricter intraProxy margin (5/4 instead of 9/8) */
+#define SOLO_FLAGS_EXPERIMENT_EARLY (1ull << 41) /* Phase 11 experiment: early-exit threshold n*n*step/256 instead of /512 */
+#define SOLO_FLAGS_EXPERIMENT_LAMBDA (1ull << 42) /* Phase 11 experiment: RDOQ lambda 9/8 */
+#define SOLO_FLAGS_EXPERIMENT_GC8 (1ull << 43) /* Phase 11 experiment: refresh GOLDEN every 8 frames instead of 16 */
+#define SOLO_FLAGS_EXPERIMENT_GMARGIN (1ull << 44) /* Phase 11 experiment: golden swap margin step/4 instead of step/2 */
+#define SOLO_FLAGS_EXPERIMENT_COOP4 (1ull << 45) /* Phase 11 speed experiment: four parallel CDF adapters in the pipelined range stage */
+#define SOLO_FLAGS_EXPERIMENT_ME3 (1ull << 46) /* Phase 11 experiment: skip the two idle motion-field passes at every height (+2% fps, stream changes) */
+#define SOLO_FLAGS_EXPERIMENT_CDEFPACK (1ull << 47) /* Phase 11 speed experiment: four CDEF blocks per workgroup */
+#define SOLO_FLAGS_EXPERIMENT_SWEEP (SOLO_FLAGS_EXPERIMENT_FILTER_GATE | SOLO_FLAGS_EXPERIMENT_FILTER_MARGIN | SOLO_FLAGS_EXPERIMENT_DB_WEAK | SOLO_FLAGS_EXPERIMENT_DB_STRONG | SOLO_FLAGS_EXPERIMENT_INTRA | SOLO_FLAGS_EXPERIMENT_EARLY | SOLO_FLAGS_EXPERIMENT_LAMBDA | SOLO_FLAGS_EXPERIMENT_GC8 | SOLO_FLAGS_EXPERIMENT_GMARGIN | SOLO_FLAGS_EXPERIMENT_COOP4 | SOLO_FLAGS_EXPERIMENT_ME3 | SOLO_FLAGS_EXPERIMENT_CDEFPACK)
+#define SOLO_FLAGS_QUALITY   (SOLO_FLAGS_PHASE11 | SOLO_FLAGS_EXPERIMENT_ME | SOLO_FLAGS_EXPERIMENT_FILTER_MARGIN | SOLO_FLAGS_EXPERIMENT_DB_STRONG | SOLO_FLAGS_EXPERIMENT_COOP4 | SOLO_FLAGS_EXPERIMENT_ME3) /* 106248667627495: thorough 16x16 ME, filter-switch margin step/16, deblock *5/4, four range-coder CDF adapters (bit-exact), 3-pass motion field (+2% fps) */
 #define SOLO_FLAGS_PHASE8B    840400807u /* Phase 8B: full 16x16 ME, chroma 3-mode ADST, balanced 60 tiles, Jev v2 */
 #define SOLO_FLAGS_BALANCED   303529895u /* Phase 8A: balanced 60 tiles, Jev v2 (faster on iGPUs / older GPUs) */
 #define SOLO_FLAGS_FAST        35094439u /* Phase 7B: Jev v2, legacy tile grid */

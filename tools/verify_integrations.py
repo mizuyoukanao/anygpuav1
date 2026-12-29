@@ -158,7 +158,7 @@ def main():
     try:
         # 1. Reference solo.exe (180f captureB 1080p60 8M Phase 11)
         env_ref = os.environ.copy()
-        env_ref["SOLO_FLAGS"] = "8356593575"
+        env_ref["SOLO_FLAGS"] = "106248667627495"
         env_ref["SOLO_KBPS"] = "8000"
         run([solo_exe, clip, BUILD / "v_ref.ivf", "1920", "1080", "180", "0", "160", BUILD / "v_ref"], env=env_ref)
         ref_hdr, ref_pkts = parse_ivf(BUILD / "v_ref.ivf")

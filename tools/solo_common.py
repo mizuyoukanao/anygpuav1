@@ -11,8 +11,8 @@ def input_clip(args):
     if args.yuv:
         path = Path(args.yuv)
         w = args.width or {720:1280,1080:1920}.get(args.height)
-        if not w or not 64 <= w <= 1920 or w % 64 or not 8 <= args.height <= 1088 or args.height % 8:
-            raise ValueError('I420 width must be 64..1920 step 64, height 8..1088 step 8')
+        if not w or not 64 <= w <= 1920 or w % 64 or not 8 <= args.height <= 1088 or args.height % 2:
+            raise ValueError('I420 width must be 64..1920 step 64, height 8..1088 even')
         if path.stat().st_size < w * args.height * 3 // 2 * args.frames:
             raise ValueError('short I420 input')
         return path, w, sha(path)
@@ -90,9 +90,31 @@ def evaluate(ivf,ref,folder,frames,w,h,depth=8):
 
 
 
+def arf_ops(n, gop, arf):
+    """Decode-order (frame, kind) list: kind 0 shown, 1 hidden alt-ref, 2 show_existing."""
+    if not arf:
+        return [(i, 0) for i in range(n)]
+    ops = []
+    for base in range(0, n, gop):
+        ln = min(gop, n - base)
+        last = 0
+        ops.append((base, 0))
+        for t in range(16, ln, 16):
+            ops.append((base + t, 1))
+            ops.extend((base + f, 0) for f in range(last + 1, t))
+            ops.append((base + t, 2))
+            last = t
+        ops.extend((base + f, 0) for f in range(last + 1, ln))
+    return ops
+
 def tile_grid(w, h, flags):
     """Mirror of tileGrid() in tools/solo.cpp: (columns, rows) of AV1 tiles."""
     cols, rows = w // 64, (h + 63) // 64
+    override = os.environ.get("SOLO_TILES")
+    if override:
+        c, r = (int(v) for v in override.split(","))
+        if 1 <= c <= cols and 1 <= r <= rows and c * r <= 64:
+            return c, r
     if not flags & 1024:
         return cols, rows  # v1: one tile per superblock
     if not flags & (1 << 28):
@@ -104,7 +126,7 @@ def tile_grid(w, h, flags):
             diag = (8 if h % 16 else 4) * tw + 4 * th - 1
             if diag > 48 or c * r * 4 * th > 768:
                 continue
-            key = (tw * th, diag, tw * th - (cols // c) * (rows // r), 64 - c * r, abs(c - r))
+            key = (64 - c * r, tw * th, diag, tw * th - (cols // c) * (rows // r), abs(c - r))
             if best is None or key < best[0]:
                 best = (key, c, r)
     return best[1], best[2]

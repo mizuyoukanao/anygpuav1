@@ -38,9 +38,9 @@ static av_cold int anygpu_solo_init(AVCodecContext *avctx)
     char dname[256] = { 0 };
 
     if (avctx->width < 64 || avctx->width > 1920 || (avctx->width % 64) != 0 ||
-        avctx->height < 8 || avctx->height > 1088 || (avctx->height % 8) != 0) {
+        avctx->height < 8 || avctx->height > 1088 || (avctx->height % 2) != 0) {
         av_log(avctx, AV_LOG_ERROR,
-               "AnyGPU Solo AV1 requires width 64..1920 (multiple of 64) and height 8..1088 (multiple of 8); got %dx%d\n",
+               "AnyGPU Solo AV1 requires width 64..1920 (multiple of 64) and height 8..1088 (even); got %dx%d\n",
                avctx->width, avctx->height);
         return AVERROR(EINVAL);
     }

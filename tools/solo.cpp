@@ -49,9 +49,10 @@ void check(VkResult v){if(v!=VK_SUCCESS)throw std::runtime_error("Vulkan error "
 void need(bool ok,const char *msg){if(!ok)throw std::runtime_error(msg);}
 namespace fs=std::filesystem;
 // Tile grid in superblocks. Legacy: min(8, SBs) per axis. Flag bit 28
-// picks the AV1 Level 5.0 grid (<= 8 columns, <= 64 tiles) with the
-// smallest worst-case tile, then the shortest keyframe wavefront, the
-// smallest tile-size spread, more tiles and squarer counts. The device
+// picks the AV1 Level 5.0 grid (<= 8 columns, <= 64 tiles) with the most
+// tiles (the range stage runs one workgroup per tile), then the smallest
+// worst-case tile, the shortest keyframe wavefront, the smallest
+// tile-size spread and squarer counts. The device
 // lists bound the wavefront to 48 diagonals of at most 768 jobs.
 static void tileGrid(U cols,U rows,U height,bool balanced,U& tc,U& tr){
     tc=std::min(cols,8u);tr=std::min(rows,8u);
@@ -60,7 +61,7 @@ static void tileGrid(U cols,U rows,U height,bool balanced,U& tc,U& tr){
     for(U c=1;c<=std::min(cols,8u);c++)for(U r=1;r<=std::min(64/c,rows);r++){
         U w=(cols+c-1)/c,h=(rows+r-1)/r,diag=(height%16?8:4)*w+4*h-1;
         if(diag>48 || c*r*4*h>768)continue;
-        U key[5]={w*h,diag,w*h-(cols/c)*(rows/r),64-c*r,c>r?c-r:r-c};
+        U key[5]={64-c*r,w*h,diag,w*h-(cols/c)*(rows/r),c>r?c-r:r-c};
         if(std::lexicographical_compare(key,key+5,best,best+5)){std::copy(key,key+5,best);tc=c;tr=r;}
     }
 }
@@ -119,6 +120,10 @@ struct Solo{
     // The shader sees the low word as push and specialization constants and the
     // high word (Phase 11 onwards) only as a specialization constant.
     U lanes=1,flags=0,flagsHigh=0,kbps=0,txRatio=6;
+    // Reference-plane parity: the plane holding LAST before the next frame.
+    // It flips after every frame that refreshes LAST, but not after a hidden
+    // alt-ref frame (which only refreshes GOLDEN).
+    U surfaceBit=1;
     uint64_t flagMask()const{return uint64_t(flagsHigh)<<32|flags;}
     bool directInput=false;
     // Match the 512 tile regions, two I420 references and control
@@ -207,8 +212,9 @@ struct Solo{
         std::fprintf(stderr,"device=%s id=%x:%x\n",props.deviceName,props.vendorID,props.deviceID);
         vkGetPhysicalDeviceQueueFamilyProperties(gpu,&count,nullptr);
         std::vector<VkQueueFamilyProperties> list(count);vkGetPhysicalDeviceQueueFamilyProperties(gpu,&count,list.data());
-        // Prefer an asynchronous compute family so that a concurrent 3D
-        // workload on the graphics queue does not delay frames.
+        // The graphics family schedules the frame chain slightly faster than
+        // the dedicated compute family (bit-exact, about +1.7% on NAVI24),
+        // so it is the default; SOLO_QUEUE=compute forces the async family.
         std::string queueMode=std::getenv("SOLO_QUEUE")?std::getenv("SOLO_QUEUE"):"auto";
         need(queueMode=="auto" || queueMode=="compute" || queueMode=="graphics","SOLO_QUEUE must be auto, compute or graphics");
         const bool profiling=std::getenv("SOLO_PROFILE")!=nullptr;
@@ -216,7 +222,7 @@ struct Solo{
         U family=count;
         for(int pass=0;pass<3 && family==count;pass++)for(U f=0;f<count;f++){
             bool graphics=list[f].queueFlags&VK_QUEUE_GRAPHICS_BIT;
-            bool wanted=pass==2 || (pass==0?(queueMode=="graphics"?graphics:!graphics):(queueMode=="graphics"?!graphics:graphics));
+            bool wanted=pass==2 || (pass==0?(queueMode=="compute"?!graphics:graphics):(queueMode=="compute"?graphics:!graphics));
             if(usable(f) && wanted){family=f;break;}
         }
         need(family<count,"compute queue");
@@ -237,15 +243,15 @@ struct Solo{
             flags=U(value);flagsHigh=U(value>>32);
         }
         if(const char *arg=std::getenv("SOLO_KBPS"))kbps=std::stoul(arg);
-        need(!fmt.extended() || ((flags&3584)==3584 && !(flags&8388608)), "extended formats require a filtered single-reference v2 preset");
+        need(!fmt.extended() || ((flags&3584)==3584 && !(flags&8388608) && !(flagsHigh&8)), "extended formats require a filtered single-reference v2 preset");
         need(!(flags&65536) || (flags&2048),"GOLDEN requires filtered reference output");
         need((!(flags&(1u<<28)) || (flags&1024)) && (!(flags&8388608) || (flags&65536)), "compound requires GOLDEN");
         need(!(flags>>25) || ((flags&(1u<<25)) && (flags&491431)==491431 && !(flags&4194304)), "v2 requires Phase 5 base");
         need(!(flags&(1u<<28)) || (flags&(1u<<25)), "balanced tiles require Jev v2");
         need(!(flags&(1u<<29)) || (flags&(1u<<25)), "Phase 8B requires Jev v2");
         need(!(flags&(1u<<30)) || (flags&(1u<<29)), "Phase 9 requires Phase 8B");
-        need(!(flags&(1u<<31)) || flags==4061626279u, "Phase 10 requires the exact Phase 9 base");
-        need(!flagsHigh || (flagsHigh==1 && flags==4061626279u), "Phase 11 requires the exact Phase 10 base");
+        need(!(flags&(1u<<31)) || (flags&~226492504u)==4061626279u, "Phase 10 requires the exact Phase 9 base");
+        need(!flagsHigh || ((flagsHigh&~65534u)==1 && (flags&~226492504u)==4061626279u), "Phase 11 requires the exact Phase 10 base");
         need(!(flags&(1u<<27)) || !(flags&16777216), "choose one TX set");
         if((flags&16777216) && !(flags>>25)){
             if(const char *arg=std::getenv("SOLO_TX_RATIO"))txRatio=std::stoul(arg);
@@ -267,7 +273,7 @@ struct Solo{
         // adapters and the tape fetcher, plus the range follower in Phase 11.
         // Workgroup = that many times the reported size;
         // the shader follows the compiled subgroups and falls back itself.
-        const U rangeRoles=(flagsHigh&1)?5:4;
+        const U rangeRoles=(flagsHigh&1)?((flagsHigh&8192u)?7u:5u):4;
         const bool coopOk=(flags&1024) && lanes==1 && subgroupSize>=16 && subgroupSize<=64 &&
             (sub.supportedStages&VK_SHADER_STAGE_COMPUTE_BIT) && (sub.supportedOperations&VK_SUBGROUP_FEATURE_BASIC_BIT) &&
             rangeRoles*subgroupSize<=props.limits.maxComputeWorkGroupSize[0] && rangeRoles*subgroupSize<=props.limits.maxComputeWorkGroupInvocations;
@@ -279,6 +285,14 @@ struct Solo{
             if(arg[0]=='1' && !coopOk)std::fprintf(stderr,"range_coop unavailable (needs v2, one lane, 16..64-wide subgroups)\n");
         }
         rangeCoop=coop?subgroupSize:0;
+        // Speed experiment: narrower role slices let more range workgroups
+        // share a CU. Only the lanes per role change; the roles are derived
+        // from the local index, no subgroup builtins are involved.
+        if(rangeCoop)if(const char* arg=std::getenv("SOLO_COOP_WIDTH")){
+            const U width=std::stoul(arg);
+            need(width==16 || width==32 || width==64,"SOLO_COOP_WIDTH must be 16, 32 or 64");
+            rangeCoop=width;
+        }
         float priority=1;
         VkDeviceQueueCreateInfo qi{};qi.sType=VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
         qi.queueFamilyIndex=family;qi.queueCount=1;qi.pQueuePriorities=&priority;
@@ -486,7 +500,7 @@ struct Solo{
         check(vkQueueSubmit(queue,1,&sub,s.fence));
     }
     void wait(Slot& s){check(vkWaitForFences(dev,1,&s.fence,VK_TRUE,10000000000ULL));}
-    void send(U slot,U w,U height,U frame,U q,U limit,U trace,U gop,U zone){
+    void send(U slot,U w,U height,U frame,U q,U limit,U trace,U gop,U zone,bool hidden=false,U parity=0){
         if(height&7){
             fmt.pad(reinterpret_cast<uint8_t*>(input(slot)+fmt.source()),w,height);
             limit|=(8-(height&7))<<8;
@@ -497,6 +511,12 @@ struct Solo{
         const bool v2=(flags&1024)!=0;
         U cols=w/64,rows=(height+63)/64,blocks=cols*rows;
         U tc,tr;tileGrid(cols,rows,height,flags&(1u<<28),tc,tr);
+        if(const char* arg=std::getenv("SOLO_TILES")){
+            U c=0,r=0;
+            need(std::sscanf(arg,"%u,%u",&c,&r)==2 && c>=1 && c<=cols && r>=1 && r<=rows && c*r<=64,
+                "SOLO_TILES must be c,r with c<=cols r<=rows c*r<=64");
+            tc=c;tr=r;
+        }
         const U tw=(cols+tc-1)/tc,th=(rows+tr-1)/tr;
         U count=v2?tc*tr:blocks;
         need(cols/tc<256 && rows/tr<256,"frame too large for the tile grid");
@@ -528,7 +548,7 @@ struct Solo{
             vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipes[i]);
             // v2 packs the tile grid into spare bits (see tileGrid() in
             // solo_v2.comp): a 14th push word cost ~1.5% per kernel on the iGPU.
-            U args[]={w,height,frame,count,i,q,limit,trace,gop,v2?lanes|(tc<<8)|(tr<<16):lanes,
+            U args[]={w,height,frame,count,i,q,limit,trace,gop,v2?lanes|((surfaceBit&1u)<<7)|(tc<<8)|(tr<<16)|(hidden?1u<<15:0u)|((parity&1u)<<20):lanes,
                       v2?zone|((cols/tc)<<8)|((rows/tr)<<16):zone,flags,kbps};
             if((flags&16777216) && !(flags>>25))args[11]|=txRatio<<25;
             if(!v2)vkCmdPushConstants(cmd,pl,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof args,args);
@@ -547,7 +567,7 @@ struct Solo{
                     vkCmdPushConstants(cmd,pl,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof args,args);
                     U groups[]={key?count*th*4:jobs,pass?(syntaxJobs+63)/64:blocks,
                                 (syntaxJobs+63)/64,(count+lanes-1)/lanes,1,count,
-                                key?((flags&(32768|1u<<26))?blocks:1u):w/32*((height+31)/32),key?1u:(w*height/16+63)/64,jobs,1};
+                                key?((flags&(32768|1u<<26))?blocks:1u):w/32*((height+31)/32),key?1u:(w*height/32+63)/64,jobs,1};
                     const bool parts=queries && detail && i==0 && !key;
                     auto mark=[&](U k){
                         if(!parts)return;
@@ -566,7 +586,7 @@ struct Solo{
                             // rows once, then the filter and intra decision. See solo_v2_motion.glsl.
                             vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipes[20]);
                             for(const U step:{4u,6u,0u,2u,1u}){
-                                if(height<=720 && (step&5)==0)continue;
+                                if((height<=720 || (flagsHigh&16384u)!=0) && (step&5)==0)continue;
                                 args[4]=step;
                                 vkCmdPushConstants(cmd,pl,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof args,args);
                                 vkCmdDispatch(cmd,step==1?w/16*(height/16):(w/32*(height/16)+1)/2,1,1);
@@ -669,7 +689,7 @@ struct Solo{
                         else if(queries || filter==11)vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&b,0,nullptr,0,nullptr);
                         vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipes[filter]);
-                        if(filter==12)vkCmdDispatch(cmd,w/8*(height/8),1,1);
+                        if(filter==12)vkCmdDispatch(cmd,(flagsHigh&32768u)?(w/8*(height/8)+3)/4:w/8*(height/8),1,1);
                         else if(filter==10)vkCmdDispatch(cmd,w/16+1,(height+63)/64+1,3);
                         else vkCmdDispatch(cmd,height/16+1,w/64,3);
                         if(split && filter!=12){
@@ -693,6 +713,7 @@ struct Solo{
         b.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;b.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
         vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&b,0,nullptr,0,nullptr);
         submit(s);
+        if(v2 && !hidden)surfaceBit^=1;
         s.frame=frame;s.count=count;s.jobs=jobs;s.detail=detail && v2 && split && wide;
         s.queueLimit=((flags>>19)&15)?w/16*(height/16):(flags&262144)?w/32*((height+31)/32):count;
     }
@@ -721,26 +742,33 @@ struct Solo{
         return out[OBU];
     }
 };
-// Runs feed(0..n-1) on its own thread, at most two frames ahead of the ones
-// released, and hands any exception to the waiting thread.
+// Runs feed(0..limit-1) on its own thread, at most two frames ahead of the
+// ones released, and hands any exception to the waiting thread. limit==0
+// runs until feed() returns false (input exhausted).
 class Feeder{
     std::mutex lock;std::condition_variable change;
-    U sent=0,released=0;bool stop=false;std::exception_ptr error;std::thread worker;
+    U sent=0,released=0;bool stop=false,ended=false;std::exception_ptr error;std::thread worker;
 public:
-    Feeder(U n,std::function<void(U)> feed){
-        if(!n)return;
-        worker=std::thread([this,n,feed]{
+    Feeder(bool enable,U limit,std::function<bool(U)> feed){
+        if(!enable)return;
+        worker=std::thread([this,limit,feed]{
             try{
-                for(U i=0;i<n;i++){
+                for(U i=0;limit==0 || i<limit;i++){
                     {
                         std::unique_lock<std::mutex> hold(lock);
                         change.wait(hold,[&]{return stop || i<released+2;});
                         if(stop)return;
                     }
-                    feed(i);
+                    if(!feed(i)){
+                        {std::lock_guard<std::mutex> hold(lock);ended=true;}
+                        change.notify_all();
+                        return;
+                    }
                     {std::lock_guard<std::mutex> hold(lock);sent=i+1;}
                     change.notify_all();
                 }
+                {std::lock_guard<std::mutex> hold(lock);ended=true;}
+                change.notify_all();
             }catch(...){
                 {std::lock_guard<std::mutex> hold(lock);error=std::current_exception();}
                 change.notify_all();
@@ -752,10 +780,11 @@ public:
         change.notify_all();
         if(worker.joinable())worker.join();
     }
-    void await(U i){
+    bool await(U i){
         std::unique_lock<std::mutex> hold(lock);
-        change.wait(hold,[&]{return sent>i || error;});
-        if(sent<=i)std::rethrow_exception(error);
+        change.wait(hold,[&]{return sent>i || error || ended;});
+        if(sent<=i && error)std::rethrow_exception(error);
+        return sent>i;
     }
     void release(){
         {std::lock_guard<std::mutex> hold(lock);released++;}
@@ -771,17 +800,17 @@ static void runEncode(int argc,char **argv,Solo& gpu){
         need(gop>0,"invalid GOP");
         need(limit>=1 && limit<=64 && trace<=1,"scan or trace");
         U w=std::stoul(argv[3]),h=std::stoul(argv[4]),n=std::stoul(argv[5]),q=std::stoul(argv[7]);
-        need(w && w<=1920 && !(w%64) && h>=8 && h<=1088 && !(h%2) && n && n<=1000000 && q && q<256,"geometry/quantizer");
+        need(w && w<=1920 && !(w%64) && h>=8 && h<=1088 && !(h%2) && n<=1000000 && q && q<256,"geometry/quantizer");
         const auto begin=Clock::now();
         if(!gpu.dev)gpu.start(std::stoul(argv[6]));
-        need(gpu.fmt.extended() || !(h%8),"legacy 8-bit 420 height requires a multiple of 8");
         const size_t frameBytes=gpu.fmt.bytes(w,h);
         bool pipeIn=std::string(argv[1])=="-",pipeOut=std::string(argv[2])=="-";
 #ifdef _WIN32
         if(pipeIn)need(_setmode(_fileno(stdin),_O_BINARY)!=-1,"binary stdin");
         if(pipeOut)need(_setmode(_fileno(stdout),_O_BINARY)!=-1,"binary stdout");
 #endif
-        if(!pipeIn)need(std::filesystem::file_size(argv[1])>=frameBytes*n,"short YUV");
+        if(!pipeIn && n)need(std::filesystem::file_size(argv[1])>=frameBytes*n,"short YUV");
+        if(!pipeIn && !n)n=U(std::filesystem::file_size(argv[1])/frameBytes);
         std::unique_ptr<FILE,FileCloser> file(pipeIn?nullptr:std::fopen(argv[1],"rb"));
         FILE* input=pipeIn?stdin:file.get();
         need(input && !std::setvbuf(input,nullptr,_IONBF,0),"input open");
@@ -804,16 +833,22 @@ static void runEncode(int argc,char **argv,Solo& gpu){
         need(warmup<=1000,"SOLO_WARMUP 0..1000");
         if(warmup){
             for(U k=0;k<gpu.depth;k++)std::memset(gpu.input(k)+gpu.fmt.source(),0,frameBytes);
-            for(U i=0;i<warmup;i++){gpu.send(i%gpu.depth,w,h,i,q,limit,0,gop,zone);gpu.finish(i%gpu.depth);}
+            for(U i=0;i<warmup;i++){gpu.send(i%gpu.depth,w,h,i,q,limit,0,gop,zone,false,i&1);gpu.finish(i%gpu.depth);}
             std::fprintf(stderr,"warmup=%u\n",warmup);
         }
-        U header[]={0x46494b44u,32u<<16,0x31305641u,w|(h<<16),60,1,n,0};
+        U rate=60,scale=1;
+        if(const char* fps=std::getenv("SOLO_FPS")){
+            U r=0,s=0;
+            need(std::sscanf(fps,"%u/%u",&r,&s)==2 && r && s && r<=1000000 && s<=1000000,"SOLO_FPS must be num/den");
+            rate=r;scale=s;
+        }
+        U header[]={0x46494b44u,32u<<16,0x31305641u,w|(h<<16),rate,scale,n,0};
         output.write((char*)header,sizeof header);
         if(pipeOut)output.flush();
         timing<<"frame,bytes,ms";
         if(gpu.queries)timing<<",setup,search,refine,fraction,dct,reconstruct,syntax,range,header,pack,read_ms,submit_wait_ms,write_ms";
         if(gpu.queries && (gpu.flags&1024))timing<<",dlf_v,dlf_h,cdef";
-        timing<<",q,queued,votes,executed,skip16,skip32,skip64,cdf,fractional,deadzone,coded32,splits,wide,split8_leaves,refine_queued,refine_executed,me_votes,merge_votes,split_votes,guard_overrides,rule_heavy16,ai_votes,split_queued,split_executed,split_accepted,wide_selected,wide_coded,compound16,compound32,compound_fractional,adst_dct,dct_adst,adst_adst,adst8,adst16,flags,kbps";
+        timing<<",q,queued,votes,executed,skip16,skip32,skip64,cdf,fractional,deadzone,coded32,splits,wide,split8_leaves,refine_queued,refine_executed,me_votes,merge_votes,split_votes,guard_overrides,rule_heavy16,ai_votes,split_queued,split_executed,split_accepted,wide_selected,wide_coded,intra_flips,compound16,compound32,compound_fractional,adst_dct,dct_adst,adst_adst,adst8,adst16,flags,kbps";
         if(gpu.detail)timing<<",route,split_me,split_tx,wide_tx,inter_tx";
         timing<<"\n";
         std::ofstream route,heads;
@@ -826,10 +861,30 @@ static void runEncode(int argc,char **argv,Solo& gpu){
         const U depth=trace?1:gpu.depth;
         struct Stamp{Clock::time_point begin,sent;} stamps[2];
         std::vector<uint16_t> semiplanar(gpu.p010?frameBytes/2:0);
-        auto feed=[&](U i){
-            const U k=i%depth;
-            stamps[k].begin=Clock::now();
-            auto *dst=gpu.input(k)+gpu.fmt.source();
+        // Hidden alt-ref frames (high word bit 3): within each GOP, every
+        // frame at offset 16, 32, ... is coded once as a hidden frame (which
+        // refreshes GOLDEN only) right before the frames it predicts, and
+        // shown at its display time by a frame-header-only OBU.
+        const bool arf=(gpu.flagsHigh&8u)!=0;
+        struct Op{U frame,kind,parity;}; // 0 shown, 1 hidden alt-ref, 2 show_existing
+        std::vector<Op> ops;
+        U coded=0;
+        auto pushOp=[&](U frame,U kind){ops.push_back({frame,kind,kind==2?0u:(coded++&1u)});};
+        need(n || !arf,"alt-ref needs a known frame count");
+        if(arf){
+            for(U base=0;base<n;base+=gop){
+                U len=std::min(gop,n-base),last=0;
+                pushOp(base,0);
+                for(U t=16;t<len;t+=16){
+                    pushOp(base+t,1);
+                    for(U f=last+1;f<t;f++)pushOp(base+f,0);
+                    pushOp(base+t,2);
+                    last=t;
+                }
+                for(U f=last+1;f<len;f++)pushOp(base+f,0);
+            }
+        }else if(n)for(U i=0;i<n;i++)pushOp(i,0);
+        auto readFrame=[&](void *dst)->bool{
             if(gpu.p010){
                 need(std::fread(semiplanar.data(),1,frameBytes,input)==frameBytes,"P010 input read");
                 auto *planes=reinterpret_cast<uint16_t*>(dst);
@@ -839,66 +894,140 @@ static void runEncode(int argc,char **argv,Solo& gpu){
                     planes[area+j]=semiplanar[area+2*j]>>6;
                     planes[area+area/4+j]=semiplanar[area+2*j+1]>>6;
                 }
-            }else need(std::fread(dst,1,frameBytes,input)==frameBytes,"input read");
+                return true;
+            }
+            size_t got=std::fread(dst,1,frameBytes,input);
+            if(got==frameBytes)return true;
+            if(!n && got==0)return false;
+            need(false,"input read");
+            return false;
+        };
+        std::vector<uint8_t> chunk;
+        U chunkBase=~0u;
+        gpu.surfaceBit=1;
+        auto feed=[&](U i)->bool{
+            const Op op=ops.empty()?Op{i,0,i&1u}:ops[i]; // empty: read until EOF
+            if(op.kind==2)return true; // show_existing has no GPU work
+            const U k=i%depth;
+            stamps[k].begin=Clock::now();
+            auto *dst=gpu.input(k)+gpu.fmt.source();
+            if(arf){
+                const U frame=op.frame,base=(frame/gop)*gop;
+                if(base!=chunkBase){
+                    const U len=std::min(gop,n-base);
+                    chunk.resize(size_t(len)*frameBytes);
+                    for(U j=0;j<len;j++)need(readFrame(chunk.data()+size_t(j)*frameBytes),"input read");
+                    chunkBase=base;
+                }
+                std::memcpy(dst,chunk.data()+size_t(frame-base)*frameBytes,frameBytes);
+            }else if(!readFrame(dst))return false;
             stamps[k].sent=Clock::now();
-            gpu.send(k,w,h,i,q,limit,trace,gop,zone);
+            gpu.send(k,w,h,op.frame,q,limit,trace,gop,zone,op.kind==1,op.parity);
+            return true;
+        };
+        // The per-frame timing/counter row. A show_existing op has no shader
+        // work: its row carries the packet size and zeros everywhere else.
+        auto timingRow=[&](U frame,U bytes,double ms,const U *host,double qd,double sw,double wr,bool show){
+            auto z=[&](U k){return host?host[Solo::STAT+k]:0u;};
+            timing<<frame<<","<<bytes<<","<<ms;
+            if(gpu.queries){
+                for(U j=0;j<10;j++)timing<<","<<(show?0.0:gpu.stageMs[j]);
+                timing<<","<<(show?0.0:qd)<<","<<(show?0.0:sw)<<","<<(show?0.0:wr);
+                if(gpu.flags&1024)for(U j=0;j<3;j++)timing<<","<<(show?0.0:gpu.filterMs[j]);
+            }
+            for(U k=0;k<10;k++)timing<<","<<z(k);
+            for(U k=10;k<13;k++)timing<<","<<((gpu.flags&393216)?z(k):0);
+            timing<<","<<((gpu.flags&262144)?4*z(11):0);
+            auto stat=[&](U k){return (gpu.flags&393216)?z(k):0u;};
+            for(U k=13;k<=19;k++)timing<<","<<stat(k);
+            timing<<","<<stat(15)+stat(16)+stat(17)<<","<<stat(1)<<","<<stat(3)<<","<<stat(11)<<","<<stat(12)<<","<<stat(10);
+            timing<<","<<z(28);
+            for(U k=20;k<28;k++)timing<<","<<((gpu.flags&1024)?z(k):0u);
+            timing<<","<<gpu.flagMask()<<","<<gpu.kbps;
+            if(gpu.detail)for(U j=0;j<5;j++)timing<<","<<(show?0.0:gpu.partMs[j]);
+            timing<<"\n";
         };
         // With two slots, a feeder reads and submits the next frame while this
         // thread waits for the current one and writes it out immediately.
-        Feeder feeder(depth==2?n:0,feed);
-        for(U i=0;i<n;i++){
-            const U slot=i%depth;
-            if(depth==2)feeder.await(i);
-            else feed(i);
+        Feeder feeder(depth==2,U(ops.size()),feed);
+        std::vector<char> pendingRecon;
+        static const unsigned char showExisting[5]={0x12,0x00,0x1a,0x01,0x98};
+        U framesOut=0;
+        for(U k=0;;k++){
+            if(!ops.empty()){ if(k>=ops.size())break; }
+            else if(k>=1000000u)break;
+            const Op op=ops.empty()?Op{k,0,k&1u}:ops[k];
+            const U slot=k%depth;
+            if(op.kind==2){
+                // show_existing_frame=1, frame_to_show_map_idx=1 (GOLDEN slot).
+                auto t=Clock::now();
+                U fh[]={5,op.frame,0};
+                output.write((char*)fh,12);output.write((char*)showExisting,5);
+                if(pipeOut)output.flush();
+                if(trace){
+                    recon.seekp(std::streamoff(op.frame)*std::streamoff(frameBytes));
+                    recon.write(pendingRecon.data(),frameBytes);
+                }
+                need(output && recon,"frame write");
+                double ms=std::chrono::duration<double,std::milli>(Clock::now()-t).count();
+                timingRow(op.frame,5,ms,nullptr,0,0,0,true);
+                if(depth==2)feeder.release();
+                continue;
+            }
+            if(depth==2){ if(!feeder.await(k))break; }
+            else if(!feed(k))break;
             U bytes=gpu.finish(slot);
             const auto t=stamps[slot].begin,queued=stamps[slot].sent;
             auto done=Clock::now();
             const U *host=gpu.slots[slot].host;
-            U fh[]={bytes,i,0};
+            U fh[]={bytes,op.frame,0};
             output.write((char*)fh,12);output.write((char*)(host+Solo::OBU+4),bytes);
             if(pipeOut)output.flush();
             if(trace){
                 auto data=reinterpret_cast<const char*>(host+gpu.fmt.recon());
                 const U y=w*(gpu.fmt.depth==10?2u:1u),full=(h+7)&~7u;
                 const U c=(U(frameBytes)-y*h)/2,cp=(gpu.fmt.bytes(w,full)-y*full)/2;
-                recon.write(data,y*h);
-                recon.write(data+y*full,c);
-                recon.write(data+y*full+cp,c);
+                if(op.kind==1){
+                    pendingRecon.resize(frameBytes);
+                    std::memcpy(pendingRecon.data(),data,y*h);
+                    std::memcpy(pendingRecon.data()+y*h,data+y*full,c);
+                    std::memcpy(pendingRecon.data()+y*h+c,data+y*full+cp,c);
+                }else{
+                    recon.seekp(std::streamoff(op.frame)*std::streamoff(frameBytes));
+                    recon.write(data,y*h);
+                    recon.write(data+y*full,c);
+                    recon.write(data+y*full+cp,c);
+                }
             }
             need(output && recon,"frame write");
-            timing<<i<<","<<bytes<<","<<std::chrono::duration<double,std::milli>(Clock::now()-t).count();
-            if(gpu.queries){
-                for(double ms:gpu.stageMs)timing<<","<<ms;
-                timing<<","<<std::chrono::duration<double,std::milli>(queued-t).count()
-                    <<","<<std::chrono::duration<double,std::milli>(done-queued).count()
-                    <<","<<std::chrono::duration<double,std::milli>(Clock::now()-done).count();
-                if(gpu.flags&1024)for(double ms:gpu.filterMs)timing<<","<<ms;
-            }
-            for(U k=0;k<10;k++)timing<<","<<host[Solo::STAT+k];
-            for(U k=10;k<13;k++)timing<<","<<((gpu.flags&393216)?host[Solo::STAT+k]:0);
-            timing<<","<<((gpu.flags&262144)?4*host[Solo::STAT+11]:0);
-            auto stat=[&](U k){return (gpu.flags&393216)?host[Solo::STAT+k]:0u;};
-            for(U k=13;k<=19;k++)timing<<","<<stat(k);
-            timing<<","<<stat(15)+stat(16)+stat(17)<<","<<stat(1)<<","<<stat(3)<<","<<stat(11)<<","<<stat(12)<<","<<stat(10);
+            timingRow(op.frame,bytes,std::chrono::duration<double,std::milli>(Clock::now()-t).count(),host,
+                std::chrono::duration<double,std::milli>(queued-t).count(),
+                std::chrono::duration<double,std::milli>(done-queued).count(),
+                std::chrono::duration<double,std::milli>(Clock::now()-done).count(),false);
             if(trace && (gpu.flags>>25)){
                 const U sb=w/64*((h+63)/64);
                 need(bool(heads.write((char*)(host+2630000),sb*10*4)),"AQ trace");
                 need(bool(heads.write((char*)(host+2635120),sb*16*14*4)),"TX trace");
             }
-            if(trace && ((gpu.flags>>19)&15) && i%gop)
+            if(trace && ((gpu.flags>>19)&15) && op.frame%gop)
                 need(bool(route.write((char*)(host+2300000),w/16*(h/16)*40*4)),"Jev trace write");
-            for(U k=20;k<28;k++)timing<<","<<((gpu.flags&1024)?host[Solo::STAT+k]:0u);
-            timing<<","<<gpu.flagMask()<<","<<gpu.kbps;
-            if(gpu.detail)for(double ms:gpu.partMs)timing<<","<<ms;
-            timing<<"\n";
-            if(trace && !(gpu.flags&1024) && (gpu.flags&24) && i%gop)need(bool(route.write((char*)(host+Solo::STAT+64),w/64*((h+63)/64)*24)),"route write");
+            if(trace && !(gpu.flags&1024) && (gpu.flags&24) && op.frame%gop)need(bool(route.write((char*)(host+Solo::STAT+64),w/64*((h+63)/64)*24)),"route write");
+            framesOut++;
             if(depth==2)feeder.release();
         }
-        output.flush();if(trace)recon.flush();timing.flush();need(output && timing && recon,"flush");
+        output.flush();
+        if(!n && !pipeOut){
+            U patched[]={0x46494b44u,32u<<16,0x31305641u,w|(h<<16),rate,scale,framesOut,0};
+            local.seekp(0);
+            local.write((char*)patched,sizeof patched);
+            local.seekp(0,std::ios::end);
+        }
+        if(trace)recon.flush();timing.flush();need(output && timing && recon,"flush");
         auto end=Clock::now();
-        std::fprintf(stderr,"frames=%u init_ms=%.3f fps=%.3f total_fps=%.3f cpu_ms=%.3f\n",n,
+        U total=n?n:framesOut;
+        std::fprintf(stderr,"frames=%u init_ms=%.3f fps=%.3f total_fps=%.3f cpu_ms=%.3f\n",total,
             std::chrono::duration<double,std::milli>(start-begin).count(),
-            n/std::chrono::duration<double>(end-start).count(),n/std::chrono::duration<double>(end-begin).count(),cpuMs()-cpuStart);
+            total/std::chrono::duration<double>(end-start).count(),total/std::chrono::duration<double>(end-begin).count(),cpuMs()-cpuStart);
 }
 // Batch verification reuses Vulkan pipelines. Each line starts a new
 // independent keyframe sequence with the same flags and device.

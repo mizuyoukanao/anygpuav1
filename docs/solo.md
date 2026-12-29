@@ -27,10 +27,10 @@ Remove-Item Env:SOLO_BIT_DEPTH, Env:SOLO_CHROMA, Env:SOLO_FLAGS, Env:SOLO_KBPS
 
 ## Phase 11 の推奨設定（画質・速度両立の主力）
 
-主力フラグは **`SOLO_FLAGS=8356593575`**（Phase 10 の `4061626279` + bit 32）。bit 32 はこの組合せでだけ使える。[測定結果](../results/solo-phase11/report.md)、[実験記録](../results/solo-phase11/experiments.md)
+主力フラグは **`SOLO_FLAGS=106248667627495`**（Phase 10 の `4061626279` + bit 32 + bit 6 + bit 37/39 + bit 45）。bit 32 はこの組合せでだけ使える。bit 6（64）は半分の 16×16 を飛ばす近道をやめて全 16×16 を全探索する（VMAF +0.2 / fps −4%）。bit 37/39 はフィルター切替マージン step/16 とデブロック ×5/4（VMAF +0.04/+0.02・fps 同等）。bit 45 は範囲コーダの CDF アダプタ 4 並列化（ストリームはビット一致のまま fps +5〜6%）。bit 46 は動き場のパスを 5 本から 3 本に減らす（fps +2%）。bit 6 なしの Phase 11 は `8356593575`。[測定結果](../results/solo-phase11/report.md)、[実験記録](../results/solo-phase11/experiments.md)
 
 ```powershell
-$env:SOLO_FLAGS='8356593575'
+$env:SOLO_FLAGS='106248667627495'
 $env:SOLO_KBPS='8000'
 .\build\solo.exe input.yuv out.ivf 1920 1080 180 0 160 run 64 0 120 56
 ```

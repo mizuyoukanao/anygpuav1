@@ -4,13 +4,14 @@
 uint lfLevel(uint plane){
     uint level=uint(max(0,int(qp())-40))*32/215;
     if(phase10())level=level*7/8;
+    // Experiment bits 6/7: weaker (*3/4) or stronger (*5/4) deblocking.
+    if((featureFlags2&64u)!=0)level=level*3/4;
+    if((featureFlags2&128u)!=0)level=level*5/4;
     return plane==0?(balanced()?level*3/2:level):level*3/4;
 }
 uint strengthCode(bool uv){
-#ifdef SOLO_EXT_FMT
     // A cropped final CDEF unit has no complete 8x8 direction grid.
     if((p.limit>>8)!=0)return 0;
-#endif
     uint q=qp();
     // Primary-only CDEF. Reserve chroma filtering for coarse quantizers.
     uint pri=uv?uint(max(0,int(q)-175))/20:uint(max(0,int(q)-65))/16;
@@ -196,7 +197,7 @@ void interiorEdge(uint lane,bool horizontal){
     if(a[SHAPE+cell(b)]!=1)return;
     uint uv=uint(plane!=0),w=p.w>>uv,n=16>>uv,r=4>>uv;
     uint off=(planeBase(plane)+(b.y*w+b.x)*(8>>uv))/4;
-    uint from=(horizontal?HALF:current())+off,to=(horizontal?previous():HALF)+off;
+    uint from=(horizontal?HALF:current())+off,to=(horizontal?(hiddenFrame()?current():previous()):HALF)+off;
     uint x=4*(lane%(n/4)),y=lane/(n/4);
     uint pos=(y*w+x)/4;
     if(y<n){
@@ -237,7 +238,7 @@ void deblock(uint lane){
         }
     }
     if(center>=length+span/2 || line>=across)return;
-    uint from=horizontal?HALF:current(),to=horizontal?previous():HALF;
+    uint from=horizontal?HALF:current(),to=horizontal?(hiddenFrame()?current():previous()):HALF;
     uint off=planeBase(plane)/4,level=lfLevel(plane);
     bool activeEdge=level!=0 && center!=0 && center<length;
     // One extra element per line avoids power-of-two LDS bank conflicts.
@@ -296,7 +297,7 @@ void loadPatch(uint t,uvec2 loc,bool uv){
     uint x=loc.x*(uv?4:8)+4*(j%(pitch/4))-4;
     uint y=loc.y*(uv?4:8)+j/(pitch/4)-2;
     bool valid=x<w && y<height;
-    uint word=valid?a[previous()+(planeBase(plane)+y*w+x)/4]:0;
+    uint word=valid?a[(hiddenFrame()?current():previous())+(planeBase(plane)+y*w+x)/4]:0;
     [[unroll]] for(uint k=0;k<4;k++)taps[base+4*j+k]=valid?int((word>>(8*k))&255):-1;
 }
 // Each lane covers a line and its wrapped continuation. For each of
@@ -459,8 +460,10 @@ void cdef(uint i,uint t){
         uint row=t<16?t>>1:t&3,dx=t<16?t&1:0;
         uint x=(loc.x<<(1-shift))+dx,y=(loc.y<<(3-shift))+row;
         uint pos=planeBase(plane)/4+y*(p.w>>(2+shift))+x;
-        uint value=(t<16?applyFilter:filterUV)?packed(t):a[previous()+pos];
-        a[current()+pos]=value;
+        uint value=(t<16?applyFilter:filterUV)?packed(t):a[(hiddenFrame()?current():previous())+pos];
+        // The hidden alt-ref filters in place (source is current) and only
+        // its GOLDEN copy survives; nothing reads this frame's current plane.
+        if(!hiddenFrame())a[current()+pos]=value;
         if(refreshGolden())a[GOLDEN+pos]=value;
         if(p.trace!=0)h[RECON+pos]=value;
     }

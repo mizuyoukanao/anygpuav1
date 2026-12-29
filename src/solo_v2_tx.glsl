@@ -50,14 +50,16 @@ uint lineBase(uint pl,uint side){return pl==0?0:side*(side+HALO)+(pl-1)*(side/2)
 // Replicate the outermost pixel in words beyond either image edge.
 // Reuse transform memory before the prediction barrier.
 // Halved taps fit signed bytes: k = 0..3 in x, 4..5 in y.
-bool sharpMC=false;
+// 0 regular, 1 smooth, 2 sharp (the AV1 switchable filter symbols).
+uint mcFilter=0;
 uvec2 packedTaps(int phase){
     uvec2 t=uvec2(0);
 #ifndef SOLO_EXT_FMT
     if(phase11())
 #endif
     {
-        if(phase<8 && sharpMC)return sharpTaps(phase);
+        if(phase<8 && mcFilter==2)return sharpTaps(phase);
+        if(mcFilter==1)return smoothTaps(phase);
         [[unroll]] for(int k=0;k<6;k++)t[(k+1)>>2]|=uint((tap(phase,k)>>1)&255)<<(8*((k+1)&3));
         return t;
     }
@@ -87,7 +89,7 @@ int filterEight(uint lo,uint hi,uvec2 taps){
     return sum;
 #endif
 }
-uvec2 polishTaps(int phase,bool sharp){sharpMC=sharp;return packedTaps(phase);}
+uvec2 polishTaps(int phase,uint kind){mcFilter=kind;return packedTaps(phase);}
 uint haloPitch(uint uv){return phase11()?(wideTx()?(uv==0?44:28):uv==0?28:20):wideTx()?(uv==0?40:24):uv==0?24:16;}
 uint haloBase(uint pl){if(phase11())return pl==0?0:wideTx()?44*39+(pl-1)*28*23:28*23+(pl-1)*20*15;if(wideTx())return pl==0?0:40*37+(pl-1)*24*21;return pl==0?0:24*21+(pl-1)*16*13;}
 #ifdef SOLO_EXT_FMT
@@ -96,7 +98,7 @@ uint reconstructed(uint pos){return shared_a[nativeCurrent()+pos];}
 void horizontalMC(uvec2 b,uint side,ivec2 mv,uint lane){
     [[unroll]] for(uint pl=0;pl<3;pl++){
         uint uv=uint(pl!=0),n=side>>uv,pitch=haloPitch(uv);
-        ivec2 size=ivec2(p.w,p.height)>>uv,v=uv==0?2*mv:mv;
+        ivec2 size=ivec2(p.w,p.height-(p.limit>>8))>>uv,v=uv==0?2*mv:mv;
         if(((v.x|v.y)&7)==0)continue;
         ivec2 origin=ivec2(b)*(8>>uv)+(v>>3)-int(TAPS/2-1);
         for(uint j=lane;j<(n+HALO)*(pitch/4);j+=gl_WorkGroupSize.x){
@@ -118,7 +120,7 @@ void horizontalMC(uvec2 b,uint side,ivec2 mv,uint lane){
         int coeff=(n==4?8:0)+(v.x&7);
         uint start=(v.y&7)==0?(TAPS/2-1)*n:0,stop=(v.y&7)==0?(n+TAPS/2-1)*n:(n+HALO)*n;
         // The outer taps of the REGULAR filter are zero.
-        if(phase11() && !sharpMC && (v.y&7)!=0){start+=n;stop-=n;}
+        if(phase11() && mcFilter!=2 && (v.y&7)!=0){start+=n;stop-=n;}
         uvec2 taps=packedTaps(coeff);
         // Two neighbouring samples need at most nine bytes, three words.
         for(uint j=start+2*lane;j<stop;j+=2*gl_WorkGroupSize.x){
@@ -145,7 +147,7 @@ ivec2 verticalMC(uint pl,uint side,uint i,ivec2 mv){
     if(phase11()){
         uvec2 taps=packedTaps(coeff);
         [[unroll]] for(int k=0;k<8;k++){
-            if((k==0 || k==7) && !sharpMC)continue;
+            if((k==0 || k==7) && mcFilter!=2)continue;
             int word=lines[(at+k*n)>>1];
             sum+=bitfieldExtract(int(taps[k>>2]),8*(k&3),8)*ivec2(bitfieldExtract(word,0,16),word>>16);
         }
@@ -171,6 +173,17 @@ int compoundPixel(uint pl,uint side,uint i,uint pos,uint w,ivec2 mv){
         return ((8-dy)*t+dy*b+2)>>2;
     }
     uint at=lineBase(pl,side)+i,n=side>>uint(pl!=0);
+    if(phase11()){
+        // Eight-tap halo: the block row sits at halo index 3 and the line is x16.
+        if(dy==0)return lineAt(at+3*n);
+        uvec2 taps=packedTaps(dy);
+        int sum=0;
+        [[unroll]] for(int k=0;k<8;k++){
+            if((k==0 || k==7) && mcFilter!=2)continue;
+            sum+=bitfieldExtract(int(taps[k>>2]),8*(k&3),8)*lineAt(at+k*n);
+        }
+        return (sum+32)>>6;
+    }
     if(dy==0)return lineAt(at+2*n);
     int sum=0;
     [[unroll]] for(int k=0;k<6;k++)sum+=tap(dy,k)*lineAt(at+k*n);
@@ -410,7 +423,12 @@ uint chooseTxType(uvec4 e,uint side,bool isInter,uint mode,uint idx){
 // Frames that later ones predict from for longer keep more detail.
 uint frameScale(){
     uint pos=p.frame%p.gop;
-    return pos==0?6:pos%16==0?12:16;
+    uint s=pos==0?6:pos%16==0?12:16;
+    // Experiment bit 3: keep more detail (RDOQ lambda 7/8).
+    if((featureFlags&8)!=0)s=s*7/8;
+    // Experiment bit 10: RDOQ lambda 9/8.
+    if((featureFlags2&1024u)!=0)s=s*9/8;
+    return s;
 }
 // Tuned on VMAF, PSNR and SSIM together: luma bits cost more at high frequencies,
 // where the loss is least visible, and little for the first few.
@@ -442,7 +460,9 @@ shared uint bestEnd[3],lastRank[3];
 uint inverseScan(uint dim){return dim==32?Inv_Scan_32x32:dim==16?Inv_Scan_16x16:dim==8?Inv_Scan_8x8:Inv_Scan_4x4;}
 void quantize10(uint idx,uint side,uint lane,bool isInter){
     uint area=side*side,m=area/64,scale=frameScale();
-    int dc=int(src[Dc_Qlookup+qp()]),ac=int(src[Ac_Qlookup+qp()]);
+    // The signalled per-SB delta_q must steer the quantizer and reconstruction.
+    uint q=aq()?uint(int(qp())+4*qOffset(idx/64)):qp();
+    int dc=int(src[Dc_Qlookup+q]),ac=int(src[Ac_Qlookup+q]);
     if(lane<3){bestEnd[lane]=0;ends[lane]=0;lastRank[lane]=0;}
     barrier();
     for(uint j=lane;j<area*3/2;j+=gl_WorkGroupSize.x){
@@ -587,7 +607,7 @@ void transformBlock(uvec2 b,uint side,uint id,uint lane){
     bool pair=compoundEnable!=0 && isInter && refId(idx)==2;
     mcReference=isInter && refId(idx)==1?GOLDEN:previous();
     ivec2 mv=unpackMV(a[MV+idx]);
-    if(phase11() && isInter)sharpMC=a[FILTER+idx]!=0;
+    if(phase11() && isInter)mcFilter=a[FILTER+idx];
     if(teacher() && stageID==17)mv=unpackMV(a[CONSENSUS+a[WIDE_JOBS+id]]);
     if(lane==0){lastY=0;prevY=0;txKind=0;}
     if((multiTx==1 || (multiTx==2 && !isInter)) && lane<4)energy[lane]=0;
@@ -622,7 +642,9 @@ void transformBlock(uvec2 b,uint side,uint id,uint lane){
         ivec2 v=uv==0?2*mv:mv;
         bool planeTaps=useTaps && ((v.x|v.y)&7)!=0;
         if(isInter && !pair && !planeTaps){
-            uint addr=pos+uint((v.y>>3)*int(w)+(v.x>>3));
+            uint ch=(p.height-(p.limit>>8))>>uv;
+            int ry=min(int(xy.y)+int(v.y>>3),int(ch)-1);
+            uint addr=planeBase(pl)+uint(ry)*w+uint(int(xy.x)+int(v.x>>3));
             pred=bilinear(addr,w,uint(v.x&7),uint(v.y&7));
         }
         if(planeTaps && !pair){
@@ -696,7 +718,7 @@ void transformBlock(uvec2 b,uint side,uint id,uint lane){
         }
         if(perceptual() && pl==0 && rank>=12)zone+=qOffset(idx/64)*(rank>=32?5:2);
         if(trim && pl!=0 && pos!=0)zone+=balanced()?10:100;
-        uint limit=p.limit*dim*dim/64;
+        uint limit=(p.limit&255)*dim*dim/64;
         if(p.kbps!=0 && dim==16)limit=min(limit,inter()?(qualityPlus()?224u:128u):256u-qp()*3/4);
         // TX_32X32 uses the full 32-stride scan and a dequant shift
         // of one. Keep EOB below 1024 for the packed ten-bit field.

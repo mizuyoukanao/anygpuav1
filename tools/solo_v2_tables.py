@@ -176,6 +176,20 @@ def build(tables, target, ext=False):
             lo, hi = [sum(((v//2) & 255) << (8*j) for j, v in enumerate(row[k:k+4])) for k in (0, 4)]
             print(f'if(phase=={i})return uvec2({lo}u,{hi}u);', file=g)
         print('return uvec2(0);}', file=g)
+        # Phase 11: EIGHTTAP_SMOOTH at even phases (doubled 6-bit AV1 table);
+        # phases 8..15 are the width <= 4 variants.
+        smooth = [
+            0,0,0,128,0,0,0,0,   0,0,26,62,36,4,0,0,   0,0,20,60,42,6,0,0,   0,0,16,56,46,10,0,0,
+            0,-2,14,52,52,14,-2,0,  0,0,10,46,56,16,0,0,  0,0,6,42,60,20,0,0,  0,0,4,36,62,26,0,0,
+            0,0,0,128,0,0,0,0,   0,0,26,62,36,4,0,0,   0,0,20,60,42,6,0,0,   0,0,16,56,46,10,0,0,
+            0,0,12,52,52,12,0,0,  0,0,10,46,56,16,0,0,  0,0,6,42,60,20,0,0,  0,0,4,36,62,26,0,0]
+        print('uvec2 smoothTaps(int phase){', file=g)
+        for i in range(16):
+            row = smooth[8*i:8*i+8]
+            assert sum(row) == 128 and not any(v % 2 for v in row)
+            lo, hi = [sum(((v//2) & 255) << (8*j) for j, v in enumerate(row[k:k+4])) for k in (0, 4)]
+            print(f'if(phase=={i})return uvec2({lo}u,{hi}u);', file=g)
+        print('return uvec2(0);}', file=g)
         mark('Init', len(out))
         for q in range(4):
             bank = []
@@ -257,10 +271,12 @@ def build(tables, target, ext=False):
                     mark(name, len(bank))
                 for x in vals:
                     pack([x])
-            # Phase 11, single-reference contexts of SVT default_switchable_interp_cdf.
+            # Phase 11 switchable interp filter contexts: four single-reference
+            # then four compound (SVT default_switchable_interp_cdf).
             if not q:
                 mark('InterpFilter', len(bank))
-            for row in [[31935,32720],[5568,32719],[422,2938],[28244,32608]]:
+            for row in [[31935,32720],[5568,32719],[422,2938],[28244,32608],
+                        [31206,31953],[4862,32121],[770,1152],[20889,25637]]:
                 pack(row)
             if not q:
                 mark('MvJoint', len(bank))

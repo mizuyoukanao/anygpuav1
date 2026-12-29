@@ -75,8 +75,9 @@ const uint CONSENSUS=WIDE_JOBS+2048,TRACE_BASE=2300000;
 // Phase 10 frame-local values: tile size field width, inherited CDF tile.
 const uint TILE_FIELD=CTRL+50,CDF_TILE=CTRL+51,HEAVY_INDIRECT=CTRL+52,KEY_FLOOR=CTRL+55;
 const uint MV2=CONSENSUS+8704,PRED2=MV2+CELLS,TX_TYPE=PRED2+CELLS;
-// Phase 11 never codes compound blocks, so their vector slots are free.
-const uint FILTER=MV2;
+// Compound blocks use MV2, so phase 11 filter flags take the free tail.
+const uint FILTER=compoundEnable!=0?TX_TYPE+CELLS:MV2;
+const uint QUADCOST=FILTER+CELLS;
 bool jev(){return (featureFlags&7864320)!=0;}
 bool adaptive(){return (featureFlags&3145728)!=0;}
 bool guarded(){return (featureFlags&2097152)!=0;}
@@ -111,13 +112,22 @@ bool wideTx(){return wideStage;}
 bool tilePass(){return stageID==22;}
 const bool intraOnly=stageID==0 || stageID==19 || stageID==22;
 bool intraStage(){return intraOnly;}
-bool refreshGolden(){return goldenEnable!=0 && (p.frame%p.gop)%16==0;}
+bool arfEnabled(){return (featureFlags2&8u)!=0;}
+bool hiddenFrame(){return (p.lanes&32768u)!=0;}
+uint surfaceParity(){return (p.lanes>>7)&1u;}
+// Decode-order parity of this coded frame (hidden alt-refs included).
+uint codeParity(){return (p.lanes>>20)&1u;}
+// The key frame also primes GOLDEN: the decoder's slot 1 still holds it until
+// the first alt-ref refreshes both slots.
+bool refreshGolden(){uint period=(featureFlags2&2048u)!=0?8u:16u;return goldenEnable!=0 && (arfEnabled()?(hiddenFrame() || p.frame%p.gop==0):(p.frame%p.gop)%period==0);}
 uint refId(uint idx){return goldenEnable!=0?a[REF_ID+idx]:0;}
 bool balanced(){return (featureFlags&16384)!=0;}
 bool qualityPlus(){return (featureFlags&(1u<<29))!=0;}
 bool phase9(){return (featureFlags&(1u<<30))!=0;}
 bool phase10(){return (featureFlags&(1u<<31))!=0;}
 bool phase11(){return (featureFlags2&1u)!=0;}
+bool smoothOn(){return (featureFlags2&2u)!=0;}
+bool cdefPack(){return (featureFlags2&32768u)!=0;}
 // Small GPUs encode these sizes in real time, so Phase 11 omits its costliest tools.
 bool lowLatency(){return p.height<=720;}
 bool aq(){return perceptual() || (featureFlags&32768)!=0;}
@@ -129,21 +139,24 @@ uint qp(){return a[CTRL+4];}
 uint qctx(){return qp()<=20?0:qp()<=60?1:qp()<=120?2:3;}
 bool adapt(){return inter() && (featureFlags&4)!=0;}
 bool carry(){return adapt() && advanced();}
-bool loadPrevious(){return carry() && p.frame%p.gop>1;}
+// An alt-ref at offset 16 directly follows the key frame, which carries no
+// adapted CDFs: the decoder resolves its primary reference to the key's
+// default context, so this frame starts from the defaults as well.
+bool loadPrevious(){uint r=p.frame%p.gop;return carry() && r>1 && !(hiddenFrame() && r==16) && !(arfEnabled() && !hiddenFrame() && (r&15)==1 && r+15<p.gop);}
 uint initWord(uint j){
-    if(loadPrevious())return a[PREV_CDF+2048*((p.frame+1)&1)+j];
+    if(loadPrevious())return a[PREV_CDF+2048*(codeParity()^1u)+j];
     return src[Init+qctx()*InitStride+j];
 }
-uint previous(){return REF+PLANE*(1-(p.frame&1));}
-uint current(){return REF+PLANE*(p.frame&1);}
+uint previous(){return REF+PLANE*surfaceParity();}
+uint current(){return REF+PLANE*(1u-surfaceParity());}
 uvec2 grid(){return uvec2(p.w/64,(p.height+63)/64);}
 // Tile columns and rows from the host: min(8, SBs) per axis, or the
 // balanced Level 5.0 grid of flag bit 28. Larger tiles come first.
 // p.lanes = range lanes | columns << 8 | rows << 16 and
 // p.zone = deadzone | (SBs / columns) << 8 | (SBs / rows) << 16: a 14th push
 // word or runtime division here cost 1.5-3% per kernel on a 2-CU iGPU.
-uvec2 tileGrid(){return uvec2((p.lanes>>8)&255u,p.lanes>>16);}
-uint rangeLanes(){return p.lanes&255u;}
+uvec2 tileGrid(){return uvec2((p.lanes>>8)&127u,(p.lanes>>16)&15u);}
+uint rangeLanes(){return p.lanes&127u;}
 uint deadzone(){return p.zone&255u;}
 uvec2 tileQuot(){return uvec2((p.zone>>8)&255u,p.zone>>16);}
 uvec2 tileRem(){return grid()-tileQuot()*tileGrid();}
@@ -391,7 +404,7 @@ void header(uint lane){
         if(lane==0){a[TILE_FIELD]=field;a[CDF_TILE]=donor;}
         // The busiest tile has adapted furthest. Its CDFs seed the next frame.
         if(carry())for(uint j=lane;j<InitSize;j+=64)
-            a[PREV_CDF+(p.frame&1)*2048+j]=a[donor*STRIDE+CDF+j]&src[CountMasks+j];
+            a[PREV_CDF+codeParity()*2048+j]=a[donor*STRIDE+CDF+j]&src[CountMasks+j];
         barrier();
     }
     if(lane<p.count)sum=a[LENGTHS+lane]+field*uint(lane+1<p.count);
@@ -413,7 +426,7 @@ void header(uint lane){
 #ifdef SOLO_EXT_FMT
         bits(10,4);bits(10,4);bits(p.w-1,11);bits(p.height-1-(p.limit>>8),11);
 #else
-        bits(10,4);bits(10,4);bits(p.w-1,11);bits(p.height-1,11);
+        bits(10,4);bits(10,4);bits(p.w-1,11);bits(p.height-1-(p.limit>>8),11);
 #endif
         bits(uint(filters())<<1,14); // frame ID, 64 SB, intra, inter, screen, superres, CDEF, restoration
 #ifdef SOLO_EXT_FMT
@@ -432,10 +445,11 @@ void header(uint lane){
         }
         put(0x32);sz=cursor;cursor+=3;
         if(inter()){
-            bits(3,4);bits(carry()?0:adapt()?2:3,2);bits(0,1); // shown P, resilient, fixed size
+            if(hiddenFrame()){bits(2,4);bits(1,1);}else bits(3,4); // shown P or hidden alt-ref (showable)
+            bits(carry()?0:adapt()?2:3,2);bits(0,1); // resilient, fixed size
             // Sequence order hints are disabled, hence no short-signalling bit.
             if(carry())bits(loadPrevious()?0:7,3);
-            bits(refreshGolden()?3:1,8);
+            bits(hiddenFrame()?2:(refreshGolden()?3:1),8); // alt-ref refreshes GOLDEN only
             bits(goldenEnable!=0?1u<<9:0,21); // fourth three-bit index is GOLDEN
             if(phase11())bits(2,4); // a switchable filter has no frame filter field
             else bits(tapFilter==0?6:0,6); // render size, precision, fixed filter, motion mode
@@ -505,7 +519,13 @@ void main(){
     if(stageID==10 || stageID==11){
         deblock(lane);
     }else if(stageID==12){
-        cdef(tileID,lane);
+        if(cdefPack()){
+            uint blocks=p.w/8*p.height/8;
+            for(uint j=0;j<4;j++){
+                uint i=4*tileID+j;
+                if(i<blocks)cdef(i,lane);
+            }
+        }else cdef(tileID,lane);
     }else if(stageID==7){
         if(id==0)beginFrame();
         if(inter())pyramid(id);
@@ -563,7 +583,7 @@ void main(){
             barrier();
             uint at=cacheCDF!=0?((p.count/2)%rangeLanes())*InitSize:(p.count/2)*STRIDE;
             for(uint j=lane;j<InitSize;j+=gl_WorkGroupSize.x)
-                a[PREV_CDF+(p.frame&1)*2048+j]=loadCDF(at+j)&src[CountMasks+j];
+                a[PREV_CDF+codeParity()*2048+j]=loadCDF(at+j)&src[CountMasks+j];
         }
     }else if(stageID==4){
         header(lane);

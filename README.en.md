@@ -31,7 +31,7 @@ Any GPU capable of Vulkan Compute—including older generations without hardware
 
 > All numbers below are measured using pure Vulkan Compute (no hardware video encoder blocks). Test clips (`captureA/B` 1080p60 real-world footage vs. synthetic `pattern.py`) and flag revisions are noted explicitly.
 
-### 1. Latest Flagship Preset (Phase 11: `quality` / `SOLO_FLAGS=8356593575`)
+### 1. Latest Flagship Preset (Phase 11: `quality` / `SOLO_FLAGS=106248667627495`; speed/quality below measured with `8356593575`, the default adds full 16x16 search: +0.2 VMAF, -4% fps, plus a step/16 filter-switch margin and a 5/4 deblock strength: +0.04/+0.02 VMAF, same fps, plus four parallel range-coder CDF adapters: bit 45, bit-exact, +5-6% fps, plus three motion-field passes per frame: bit 46, +2% fps)
 
 | GPU | OS | Resolution / Bitrate | Clip | Speed (fps) | Median Round Trip at 60 Hz Input | 60 Hz Real-Time (600f) |
 |---|---|---|---|---:|---:|---|
@@ -163,7 +163,7 @@ anygpuav1/
 
 | Preset | `SOLO_FLAGS` | Recommended Use |
 |---|---:|---|
-| **`quality`** (default) | `8356593575` | Discrete GPUs (Phase 11, highest quality) |
+| **`quality`** (default) | `106248667627495` | Discrete GPUs (Phase 11 + full 16x16 search, highest quality) |
 | **`10`** | `4061626279` | Previous flagship (Phase 10) |
 | **`9`** | `1914142631` | Older flagship (Phase 9) |
 | **`balanced`** | `303529895` | 2-CU iGPUs needing strict 0-late at 720p60 or lower GPU load (Phase 8A uniform tiles) |
@@ -188,7 +188,7 @@ pwsh -NoProfile -File tools/build_solo.ps1
 
 # 2. Generate a synthetic test clip and encode (1080p60 / 8 Mbps / Phase 11)
 python tools/pattern.py --raw-yuv build/test.yuv
-$env:SOLO_FLAGS='8356593575'
+$env:SOLO_FLAGS='106248667627495'
 $env:SOLO_KBPS='8000'
 .\build\solo.exe build\test.yuv build\out.ivf 1920 1080 120 0 160 build\timing 64 0 120 56
 

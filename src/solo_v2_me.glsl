@@ -17,7 +17,7 @@ void beginFrame(){
             q0=min(p.q,uint(clamp(212-int(clamp(bpk,800u,9000u))*13/1000,80,210)));
         }
         a[CTRL+5]=q0;a[CTRL+6]=0;a[CTRL+7]=0;
-        if(phase11())a[KEY_FLOOR]=0;
+        if(phase11()){a[KEY_FLOOR]=0;a[CTRL+56]=0;}
     }
     a[CTRL+4]=p.kbps==0?p.q:a[CTRL+5];
 }
@@ -39,6 +39,14 @@ void centerAQ(){
 void rateControl(){
     if(p.kbps==0)return;
     int q=int(a[CTRL+5]),budget=int((p.kbps*1000+240)/480);
+    // Above 720p a byte-driven controller collapses dissolves: hold one quality
+    // level across the GOP and steer it by the previous GOP's byte error.
+    if(phase11() && p.height>720){
+        // Experiment bit 4: cheaper keyframes.
+        int keyOffset=(featureFlags&16)!=0?30:22;
+        a[CTRL+4]=uint(clamp(q-(p.frame==0?18:inter()?0:keyOffset),32,240));
+        return;
+    }
     if(phase10() && !inter()){
         int key=q-(p.frame==0?18:p.height<=720?-8:22);
         if(phase11() && p.height<=720)key=p.frame==0?q-6:max(key,min(int(a[KEY_FLOOR]),q+56));
@@ -68,6 +76,7 @@ void finishFrame(uint bytes){
     for(uint j=0;j<8;j++)h[STAT+20+j]=a[CTRL+42+j];
     h[STAT]=qp();h[STAT+1]=0;
     for(uint j=0;j<12;j++)h[STAT+2+j]=a[CTRL+8+j];
+    h[STAT+28]=a[CTRL+16];
     if(routed()){
         h[STAT+1]=a[SPLIT_INDIRECT];
         h[STAT+10]=a[CTRL+18];
@@ -86,7 +95,19 @@ void finishFrame(uint bytes){
         int target=5*budget/2;
         a[KEY_FLOOR]=uint(max(0,int(qp())+127*(int(bytes)-target)/(int(bytes)+target)));
     }
-    if(inter()){
+    if(phase11() && p.height>720){
+        // Update every 30 frames so long GOPs converge as fast as one-second ones.
+        uint win=min(p.gop,30u);
+        int acc=int(a[CTRL+56])+int(bytes);
+        if(p.frame%win==win-1){
+            int gb=budget*int(win);
+            int nudge=clamp((acc-gb)*24/max(gb,1),-8,8);
+            if((featureFlags2&4u)!=0)nudge=clamp(nudge+clamp(debt/(budget*15),-2,2),-8,8);
+            a[CTRL+5]=uint(clamp(int(a[CTRL+5])+nudge,32,255));
+            acc=0;
+        }
+        a[CTRL+56]=uint(acc);
+    }else if(inter()){
         // Amortize the extra three frame budgets across the GOP.
         int target=budget-budget*3/int(max(p.gop,6u))-clamp(debt/26,-budget/3,budget/3);
         int change=clamp((int(bytes)-target)*13/max(target,1),-9,18);
@@ -325,7 +346,10 @@ void intraProxy(uvec2 b,uint id,uint lane,uint sad){
         uvec3 cost=uvec3(0);
         for(uint i=0;i<8;i++)cost+=proxy[i];
         uint best=min(cost.x,min(cost.y,cost.z))*step*step;
-        if(best*(qualityPlus()?9:5)/(qualityPlus()?8:4)+n*n*(qualityPlus()?2:3+src[Ac_Qlookup+qp()]/64)<sad){
+        // Experiment bit 8: stricter intra margin (5/4 instead of 9/8).
+        uint num=(featureFlags2&256u)!=0?5u:(qualityPlus()?9u:5u);
+        uint den=(featureFlags2&256u)!=0?4u:(qualityPlus()?8u:4u);
+        if(best*num/den+n*n*(qualityPlus()?2:3+src[Ac_Qlookup+qp()]/64)<sad){
             uint d=local.y/2+local.x/(n/8);
             uint j=atomicAdd(a[INDIRECT+3*d],1);
             a[LISTS+d*768+j]=id;
@@ -414,7 +438,9 @@ void refine(uint id,uint lane){
     uint step=src[Ac_Qlookup+qp()];
     bool fast=jevV2!=0 && (featureFlags&1048576)!=0;
     // The motion field passes make up for an earlier stop.
-    bool cheap=phase11() && lowLatency()?bestSad<uint(n*n)*step/96:phase10()?bestSad<uint(n*n)*step/512:phase9()?(bestSad<uint(n*n)*step/256):(bestSad<uint(n*n)*step/80);
+    // Experiment bit 9: tighter early-exit threshold for the dense search.
+    uint earlyDenom=(featureFlags2&512u)!=0?256u:512u;
+    bool cheap=phase11() && lowLatency()?bestSad<uint(n*n)*step/96:phase10()?bestSad<uint(n*n)*step/earlyDenom:phase9()?(bestSad<uint(n*n)*step/256):(bestSad<uint(n*n)*step/80);
     // Only ambiguous matches need the learned gate. Trace records all
     // margins but applies exactly the production decision.
     bool certain=fast && bestSad>(phase9()?2u*step:5u*step);
@@ -460,8 +486,9 @@ void refine(uint id,uint lane){
     barrier();
     if(adaptive() && n==16)cheap=(jevV2!=0 && cheap) || (!certain && scores[0]==0);
     else if(adaptive() && jevV2==0)cheap=false; // always refine the 8-row tail as in Phase 6A
-    uint age=((p.frame%p.gop+15)%16)+1;
-    if(cheap && !teacher() && compoundEnable!=0 && jevV2!=0 && n==16 && age!=1){
+    uint period=(featureFlags2&2048u)!=0?8u:16u;
+    uint age=((p.frame%p.gop+period-1)%period)+1;
+    if(cheap && !teacher() && compoundEnable!=0 && jevV2!=0 && n==16 && (arfEnabled() || age!=1)){
         ivec2 pt=xy+2*ivec2(col,row),mv=((seeds[k]+4)>>3)*8;
         uint pos=pt.y*p.w+pt.x;
         int org=int(sampleSrc(pos));
@@ -482,7 +509,8 @@ void refine(uint id,uint lane){
         return;
     }
     // Phase 11 searches every other block. The motion field passes fill the rest.
-    if(phase11() && n==16 && ((b.x^b.y)&2)!=0)cheap=true;
+    // Bit 6 skips that shortcut and searches every block.
+    if(phase11() && n==16 && ((b.x^b.y)&2)!=0 && (featureFlags&64)==0)cheap=true;
     if(cheap && !teacher()){
         if(lane==0){
             ivec2 v0=(phase9() && fits(xy,n,seeds[k]))?seeds[k]:((seeds[k]+4)>>3)*8;
@@ -568,10 +596,18 @@ void refine(uint id,uint lane){
     v=seed*4+quarterOffset(k,seed,best);
     // Compare zero and the winning full-pel seed on the same quarter
     // sample grid as LAST. Immediately after refresh the surfaces coincide.
-    if(goldenEnable!=0 && (p.frame%p.gop)%16!=1 && (sad>uint(n*n) || (jevV2!=0 && compoundEnable!=0 && n==16))){
+    if(goldenEnable!=0 && ((p.frame%p.gop)%16!=1 || arfEnabled()) && (sad>uint(n*n) || (jevV2!=0 && compoundEnable!=0 && n==16))){
         ivec2 lastMV=v;
         if(phase9()){
-            ivec2 gProj=clamp((lastMV*int(age)+2)>>2,-xy,ivec2(p.w,p.height)-n-xy);
+            int gAge=int(age);
+            if(arfEnabled()){
+                // Distance to the GOLDEN frame: the alt-ref brackets its
+                // 16-frame segment from the future, the tail sees it behind.
+                uint f=p.frame%p.gop,gd=((f/16u)+1u)*16u;
+                if(gd>=p.gop)gd=(f/16u)*16u;
+                gAge=int(f)-int(gd);
+            }
+            ivec2 gProj=clamp((lastMV*gAge+2)>>2,-xy,ivec2(p.w,p.height)-n-xy);
             uint gIdx=lane/21,j=lane%21;
             ivec2 g=gIdx==0?ivec2(0):gIdx==1?seed:gProj;
             uint cost=0;
@@ -596,7 +632,7 @@ void refine(uint id,uint lane){
             uint bestG=c0<=c1?0u:1u;
             uint bestGCost=bestG==0?c0:c1;
             if(c2<bestGCost){bestG=2u;bestGCost=c2;}
-            if(bestGCost+max(16u,src[Ac_Qlookup+qp()]/2)<sad+mvPrice(v)){
+            if(bestGCost+((featureFlags2&4096u)!=0?max(16u,src[Ac_Qlookup+qp()]/4):max(16u,src[Ac_Qlookup+qp()]/2))<sad+mvPrice(v)){
                 v=bestG==0?ivec2(0):bestG==1?4*seed:4*gProj;
                 sad=bestG==0?scores[0]:bestG==1?scores[21]:scores[42];
                 if(lane==0)a[REF_ID+cell(b)]=1;
@@ -624,7 +660,7 @@ void refine(uint id,uint lane){
             uint price=mvPrice(4*seed);
             bool zero=scores[0]<=scores[32]+price;
             uint alt=zero?scores[0]:scores[32];
-            if(alt+(zero?0:price)+max(16u,src[Ac_Qlookup+qp()]/2)<sad+mvPrice(v)){
+            if(alt+(zero?0:price)+((featureFlags2&4096u)!=0?max(16u,src[Ac_Qlookup+qp()]/4):max(16u,src[Ac_Qlookup+qp()]/2))<sad+mvPrice(v)){
                 v=zero?ivec2(0):4*seed;
                 sad=alt;
                 if(lane==0)a[REF_ID+cell(b)]=1;
@@ -676,13 +712,14 @@ void refine(uint id,uint lane){
     if(lane==0){
         if(teacher() && n==16){
             uint r=recordAt(id)+30;
-            h[r]-=sad+mvPrice(v)+(refId(cell(b))!=0?max(16u,src[Ac_Qlookup+qp()]/2):0);
+            h[r]-=sad+mvPrice(v)+(refId(cell(b))!=0?((featureFlags2&4096u)!=0?max(16u,src[Ac_Qlookup+qp()]/4):max(16u,src[Ac_Qlookup+qp()]/2)):0);
         }
         a[at]=packMV(v);
         atomicAdd(a[CTRL+21],sad);
         if(((v.x|v.y)&3)!=0)atomicAdd(a[CTRL+14],1);
     }
     // Phase 11 decides this for 16x16 blocks after the motion field passes.
+    // Experiment bit 33: allow the 16x16 proxy decision here as well.
     if(queueTest()==0 && advanced() && (!phase11() || n==8) && sad>uint(n*n)*4)intraProxy(b,id,lane,sad);
 }
 

@@ -54,7 +54,7 @@ void predictNativeInter(uint idx,uint pl,uvec2 origin,uint w,uint rows,uint lane
     uint ref=(refId(idx)==1?nativeGolden:nativePrevious())+planeBase(pl);
     ivec2 v=(2*unpackMV(a[MV+idx]))>>ivec2(sx(pl),sy(pl));
     ivec2 pt=ivec2(origin)+(v>>3);
-    sharpMC=phase11() && a[FILTER+idx]!=0;
+    mcFilter=phase11()?a[FILTER+idx]:0u;
     uvec2 ht=packedTaps((v.x&7)+(w==4?8:0)),vt=packedTaps((v.y&7)+(rows==4?8:0));
     if(((v.x|v.y)&7)==0){
         for(uint i=lane;i<w*rows;i+=gl_WorkGroupSize.x)

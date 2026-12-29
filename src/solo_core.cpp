@@ -62,7 +62,7 @@ void tileGrid(U cols, U rows, U height, bool balanced, U &tc, U &tr) {
             U diag = (height % 16 ? 8u : 4u) * w + 4u * h - 1u;
             if (diag > 48u || c * r * 4u * h > 768u)
                 continue;
-            U key[5] = {w * h, diag, w * h - (cols / c) * (rows / r), 64u - c * r, c > r ? c - r : r - c};
+            U key[5] = {64u - c * r, w * h, diag, w * h - (cols / c) * (rows / r), c > r ? c - r : r - c};
             if (std::lexicographical_compare(key, key + 5, best, best + 5)) {
                 std::copy(key, key + 5, best);
                 tc = c;
@@ -261,6 +261,7 @@ struct SoloEncoder {
     const char *accelText = "dp4a=0 coopmat=0";
     U txRatio = 6;
     U frameIdx = 0;
+    U surfaceBit = 1; // reference-plane parity for the next v2 frame
     bool directInput = false;
     char deviceName[256]{};
     std::vector<uint8_t> seqHeader;
@@ -414,8 +415,8 @@ struct SoloEncoder {
 
         need(width >= 64 && width <= 1920 && (width % 64) == 0,
              "width must be 64..1920 and a multiple of 64");
-        need(height >= 8 && height <= 1088 && (height % (fmt.extended() ? 2 : 8)) == 0,
-             "height must be 8..1088, even for extended formats or a multiple of 8 for I420");
+        need(height >= 8 && height <= 1088 && (height % 2) == 0,
+             "height must be 8..1088 and even");
         need(qindex >= 1 && qindex <= 255, "qindex must be 1..255");
         need(gop >= 1, "gop must be >= 1");
         need(zone >= 32 && zone <= 128, "deadzone must be 32..128");
@@ -430,8 +431,8 @@ struct SoloEncoder {
         need(!(flags & (1u << 28)) || (flags & (1u << 25)), "balanced tiles require Jev v2");
         need(!(flags & (1u << 29)) || (flags & (1u << 25)), "Phase 8B requires Jev v2");
         need(!(flags & (1u << 30)) || (flags & (1u << 29)), "Phase 9 requires Phase 8B");
-        need(!(flags & (1u << 31)) || flags == SOLO_FLAGS_PHASE10, "Phase 10 requires the exact Phase 9 base");
-        need(!flagsHigh || mask == SOLO_FLAGS_PHASE11, "Phase 11 requires the exact Phase 10 base");
+        need(!(flags & (1u << 31)) || (flags & ~SOLO_FLAGS_EXPERIMENT) == SOLO_FLAGS_PHASE10, "Phase 10 requires the exact Phase 9 base");
+        need(!flagsHigh || (mask & ~(uint64_t(SOLO_FLAGS_EXPERIMENT) | SOLO_FLAGS_EXPERIMENT_SMOOTH | SOLO_FLAGS_EXPERIMENT_RC | SOLO_FLAGS_EXPERIMENT_SWEEP)) == SOLO_FLAGS_PHASE11, "Phase 11 requires the exact Phase 10 base");
         need(!(flags & (1u << 27)) || !(flags & 16777216u), "choose one TX set");
         U jev = (flags >> 19) & 15u;
         need(!jev || ((jev == 1 || jev == 2 || jev == 4 || jev == 8) &&
@@ -481,8 +482,8 @@ struct SoloEncoder {
             for (U f = 0; f < count; f++) {
                 bool graphics = (list[f].queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0;
                 bool wanted = (pass == 2) ||
-                              (pass == 0 ? (qMode == SOLO_QUEUE_GRAPHICS ? graphics : !graphics)
-                                         : (qMode == SOLO_QUEUE_GRAPHICS ? !graphics : graphics));
+                              (pass == 0 ? (qMode == SOLO_QUEUE_COMPUTE ? !graphics : graphics)
+                                         : (qMode == SOLO_QUEUE_COMPUTE ? graphics : !graphics));
                 if (usable(f) && wanted) {
                     family = f;
                     break;
@@ -504,7 +505,7 @@ struct SoloEncoder {
         }
         subgroupSize = sub.subgroupSize;
         // Coder, two CDF adapters and tape fetcher, plus the range follower in Phase 11.
-        const U rangeRoles = (flagsHigh & 1u) ? 5u : 4u;
+        const U rangeRoles = (flagsHigh & 1u) ? ((flagsHigh & 8192u) ? 7u : 5u) : 4u;
         const bool coopOk = (flags & 1024u) && lanes == 1u && subgroupSize >= 16u && subgroupSize <= 64u &&
                             (sub.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
                             (sub.supportedOperations & VK_SUBGROUP_FEATURE_BASIC_BIT) &&
@@ -860,7 +861,7 @@ struct SoloEncoder {
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes[i]);
             U args[] = {
                 w, h, frame, count, i, qindex, 64u | ((h - height) << 8), 0u, gop,
-                v2 ? (lanes | (tc << 8) | (tr << 16)) : lanes,
+                v2 ? (lanes | ((surfaceBit & 1u) << 7) | (tc << 8) | (tr << 16) | ((frame & 1u) << 20)) : lanes,
                 v2 ? (zone | ((cols / tc) << 8) | ((rows / tr) << 16)) : zone,
                 flags, effKbps
             };
@@ -908,7 +909,7 @@ struct SoloEncoder {
                             // rows once, then the filter and intra decision. See solo_v2_motion.glsl.
                             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes[20]);
                             for (const U step : {4u, 6u, 0u, 2u, 1u}) {
-                                if (h <= 720u && (step & 5u) == 0u) {
+                                if ((h <= 720u || (flagsHigh & 16384u) != 0u) && (step & 5u) == 0u) {
                                     continue;
                                 }
                                 args[4] = step;
@@ -988,7 +989,7 @@ struct SoloEncoder {
                         }
                         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes[filter]);
                         if (filter == 12)
-                            vkCmdDispatch(cmd, w / 8u * (h / 8u), 1, 1);
+                            vkCmdDispatch(cmd, (flagsHigh & 32768u) ? (w / 8u * (h / 8u) + 3u) / 4u : w / 8u * (h / 8u), 1, 1);
                         else if (filter == 10)
                             vkCmdDispatch(cmd, w / 16u + 1u, (h + 63u) / 64u + 1u, 3);
                         else
@@ -1022,6 +1023,7 @@ struct SoloEncoder {
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
                              0, 1, &b, 0, nullptr, 0, nullptr);
         submit();
+        if (v2) surfaceBit ^= 1;
 
         need(host[OBU + 1] == 0 && host[OBU + 2] == frame && host[OBU + 3] == count &&
              host[OBU] > 0 && host[OBU] < (RECON - OBU - 4u) * 4u,
