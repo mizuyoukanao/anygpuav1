@@ -4,6 +4,7 @@
 uint lfLevel(uint plane){
     uint level=uint(max(0,int(qp())-40))*32/215;
     if(phase10())level=level*7/8;
+    if((featureFlags2&128u)!=0)level=level*5/4;
     return plane==0?(balanced()?level*3/2:level):level*3/4;
 }
 uint strengthCode(bool uv){

@@ -482,7 +482,7 @@ void refine(uint id,uint lane){
         return;
     }
     // Phase 11 searches every other block. The motion field passes fill the rest.
-    if(phase11() && n==16 && ((b.x^b.y)&2)!=0)cheap=true;
+    if(phase11() && n==16 && ((b.x^b.y)&2)!=0 && (featureFlags&64)==0)cheap=true;
     if(cheap && !teacher()){
         if(lane==0){
             ivec2 v0=(phase9() && fits(xy,n,seeds[k]))?seeds[k]:((seeds[k]+4)>>3)*8;

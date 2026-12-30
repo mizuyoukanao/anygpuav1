@@ -121,7 +121,8 @@ void decide(uint id,uint lane){
         uvec3 total=uvec3(0);
         [[unroll]] for(uint i=0;i<8;i++)total+=sums[i];
         total*=4;
-        sharp=uint(total.y+step*3/32<total.x);
+        uint margin=(featureFlags2&32u)!=0?step/16:step*3/32;
+        sharp=uint(total.y+margin<total.x);
         cost=min(total.x,total.y);
         barrier();
     }

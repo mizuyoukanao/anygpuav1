@@ -10,9 +10,12 @@ extern "C" {
 
 /* Verified Solo GPU AV1 preset flag masks (64-bit; every mask up to Phase 10 fits in 32 bits) */
 #define SOLO_FLAGS_PHASE11  8356593575ull /* Phase 11: propagated motion field, switchable SHARP filter, parallel tokens */
-#define SOLO_FLAGS_EXPERIMENT 226492416u /* optional Phase 11 additions: compound (23), TX set (24/27), perceptual AQ (26) */
+#define SOLO_FLAGS_EXPERIMENT 226492480u /* optional Phase 11 additions: compound (23), TX set (24/27), perceptual AQ (26), thorough ME (6) */
 #define SOLO_FLAGS_PHASE10   4061626279u /* Phase 10: context-aware RD quantizer, layered quality, donor-tile CDFs */
 #define SOLO_FLAGS_PHASE9    1914142631u /* Phase 9: unlocked 256px ME, 7-mode Intra, 5-mode Chroma, proj GOLDEN, Wave64 CDEF */
+#define SOLO_FLAGS_EXPERIMENT_ME 64ull /* Phase 11 thorough ME: dense search on every 16x16 block (+0.2 VMAF, -4% fps) */
+#define SOLO_FLAGS_EXPERIMENT_FILTER_MARGIN (1ull << 37) /* Phase 11 experiment: filter switch margin step/16 instead of 3*step/32 */
+#define SOLO_FLAGS_EXPERIMENT_DB_STRONG (1ull << 39) /* Phase 11 experiment: deblock level *5/4 */
 #define SOLO_FLAGS_EXPERIMENT_COOP4 (1ull << 45) /* Phase 11 speed experiment: four parallel CDF adapters in the pipelined range stage */
 #define SOLO_FLAGS_QUALITY   SOLO_FLAGS_PHASE11
 #define SOLO_FLAGS_PHASE8B    840400807u /* Phase 8B: full 16x16 ME, chroma 3-mode ADST, balanced 60 tiles, Jev v2 */
