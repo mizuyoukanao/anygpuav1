@@ -653,9 +653,24 @@ uint rangeStep(uint item){
         }
         return 0x80000000u|before;
     }
-    uint scale=(rng>>8)&255,tail=(item>>20)&1023;
-    uint upper=(item&0x40000000u)!=0?rng:((scale*(item&1023))>>1)+4*(tail+1);
-    rng=upper-((scale*((item>>10)&1023))>>1)-4*tail;
+    // rng stays below 65536 after normalization, so scale needs no mask.
+    uint scale=rng>>8;
+    uint fh=(item>>10)&1023u,tail4=(item>>18)&0xFFCu;
+    uint lower=((scale*fh)>>1)+tail4;
+    uint upper=(item&0x40000000u)!=0?rng:((scale*(item&1023u))>>1)+tail4+4u;
+    rng=upper-lower;
+    uint shift=15-findMSB(rng);
+    rng<<=shift;
+    return (before-upper)|(shift<<16);
+}
+// Common path without the golomb escape bit test or loop.
+uint rangeStepPlain(uint item){
+    uint before=rng;
+    uint scale=rng>>8;
+    uint fh=(item>>10)&1023u,tail4=(item>>18)&0xFFCu;
+    uint lower=((scale*fh)>>1)+tail4;
+    uint upper=(item&0x40000000u)!=0?rng:((scale*(item&1023u))>>1)+tail4+4u;
+    rng=upper-lower;
     uint shift=15-findMSB(rng);
     rng<<=shift;
     return (before-upper)|(shift<<16);
@@ -741,12 +756,42 @@ void tileCoop(uint index,uint lane){
         }
         if(SPLIT_CODER){
             if(role==(coop4()?5u:4u) && f==0 && k>=2){
-                uint o=b2*RING,m=ringCount[b2],to=(k&1)*RING;
-                for(uint i=0;i<m;i++)steps[to+i]=rangeStep(symbols[o+i]);
+                uint o=b2*RING,m=ringCount[b2],to=(k&1)*RING,i=0;
+                for(;i+4<=m;i+=4){
+                    uint s0=symbols[o+i],s1=symbols[o+i+1],s2=symbols[o+i+2],s3=symbols[o+i+3];
+                    if(((s0|s1|s2|s3)&0x80000000u)==0){
+                        steps[to+i]=rangeStepPlain(s0);
+                        steps[to+i+1]=rangeStepPlain(s1);
+                        steps[to+i+2]=rangeStepPlain(s2);
+                        steps[to+i+3]=rangeStepPlain(s3);
+                    }else{
+                        steps[to+i]=rangeStep(s0);
+                        steps[to+i+1]=rangeStep(s1);
+                        steps[to+i+2]=rangeStep(s2);
+                        steps[to+i+3]=rangeStep(s3);
+                    }
+                }
+                for(;i<m;i++)steps[to+i]=rangeStep(symbols[o+i]);
             }
             if(coder && k>=3){
-                uint o=b3*RING,m=ringCount[b3],from=(~k&1)*RING;
-                for(uint i=0;i<m;i++){
+                uint o=b3*RING,m=ringCount[b3],from=(~k&1)*RING,i=0;
+                for(;i+4<=m;i+=4){
+                    uint it0=steps[from+i],it1=steps[from+i+1],it2=steps[from+i+2],it3=steps[from+i+3];
+                    if(((it0|it1|it2|it3)&0x80000000u)==0){
+                        low+=it0&65535;shiftLow(int(it0>>16));
+                        low+=it1&65535;shiftLow(int(it1>>16));
+                        low+=it2&65535;shiftLow(int(it2>>16));
+                        low+=it3&65535;shiftLow(int(it3>>16));
+                    }else{
+                        uint items[4]=uint[](it0,it1,it2,it3);
+                        [[unroll]] for(uint q=0;q<4;q++){
+                            uint item=items[q];
+                            if((item&0x80000000u)!=0){rng=item&65535;golomb(symbols[o+i+q]);}
+                            else{low+=item&65535;shiftLow(int(item>>16));}
+                        }
+                    }
+                }
+                for(;i<m;i++){
                     uint item=steps[from+i];
                     if((item&0x80000000u)!=0){rng=item&65535;golomb(symbols[o+i]);}
                     else{low+=item&65535;shiftLow(int(item>>16));}
