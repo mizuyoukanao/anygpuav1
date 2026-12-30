@@ -13,6 +13,7 @@ extern "C" {
 #define SOLO_FLAGS_EXPERIMENT 226492416u /* optional Phase 11 additions: compound (23), TX set (24/27), perceptual AQ (26) */
 #define SOLO_FLAGS_PHASE10   4061626279u /* Phase 10: context-aware RD quantizer, layered quality, donor-tile CDFs */
 #define SOLO_FLAGS_PHASE9    1914142631u /* Phase 9: unlocked 256px ME, 7-mode Intra, 5-mode Chroma, proj GOLDEN, Wave64 CDEF */
+#define SOLO_FLAGS_EXPERIMENT_COOP4 (1ull << 45) /* Phase 11 speed experiment: four parallel CDF adapters in the pipelined range stage */
 #define SOLO_FLAGS_QUALITY   SOLO_FLAGS_PHASE11
 #define SOLO_FLAGS_PHASE8B    840400807u /* Phase 8B: full 16x16 ME, chroma 3-mode ADST, balanced 60 tiles, Jev v2 */
 #define SOLO_FLAGS_BALANCED   303529895u /* Phase 8A: balanced 60 tiles, Jev v2 (faster on iGPUs / older GPUs) */

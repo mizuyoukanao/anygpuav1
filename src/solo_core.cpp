@@ -431,7 +431,7 @@ struct SoloEncoder {
         need(!(flags & (1u << 29)) || (flags & (1u << 25)), "Phase 8B requires Jev v2");
         need(!(flags & (1u << 30)) || (flags & (1u << 29)), "Phase 9 requires Phase 8B");
         need(!(flags & (1u << 31)) || (flags & ~SOLO_FLAGS_EXPERIMENT) == SOLO_FLAGS_PHASE10, "Phase 10 requires the exact Phase 9 base");
-        need(!flagsHigh || (mask & ~uint64_t(SOLO_FLAGS_EXPERIMENT)) == SOLO_FLAGS_PHASE11, "Phase 11 requires the exact Phase 10 base");
+        need(!flagsHigh || (mask & ~(uint64_t(SOLO_FLAGS_EXPERIMENT) | SOLO_FLAGS_EXPERIMENT_COOP4)) == SOLO_FLAGS_PHASE11, "Phase 11 requires the exact Phase 10 base");
         need(!(flags & (1u << 27)) || !(flags & 16777216u), "choose one TX set");
         U jev = (flags >> 19) & 15u;
         need(!jev || ((jev == 1 || jev == 2 || jev == 4 || jev == 8) &&
@@ -504,7 +504,7 @@ struct SoloEncoder {
         }
         subgroupSize = sub.subgroupSize;
         // Coder, two CDF adapters and tape fetcher, plus the range follower in Phase 11.
-        const U rangeRoles = (flagsHigh & 1u) ? 5u : 4u;
+        const U rangeRoles = (flagsHigh & 1u) ? ((flagsHigh & 8192u) ? 7u : 5u) : 4u;
         const bool coopOk = (flags & 1024u) && lanes == 1u && subgroupSize >= 16u && subgroupSize <= 64u &&
                             (sub.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
                             (sub.supportedOperations & VK_SUBGROUP_FEATURE_BASIC_BIT) &&
@@ -891,7 +891,7 @@ struct SoloEncoder {
                         1u,
                         count,
                         key ? ((flags & (32768u | (1u << 26))) ? blocks : 1u) : w / 32u * ((h + 31u) / 32u),
-                        key ? 1u : (w * h / 16u + 63u) / 64u,
+                        key ? 1u : (w * h / 32u + 63u) / 64u,
                         jobs,
                         1u
                     };

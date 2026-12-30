@@ -581,11 +581,15 @@ shared uint ring[stageID==3 && rangeCoop!=0?RINGS*RING:1],symbols[stageID==3 && 
 shared uint ringCount[stageID==3 && rangeCoop!=0?RINGS:1],steps[SPLIT_CODER && stageID==3 && rangeCoop!=0?2*RING:1];
 // Words owned by the second adapter, one bit per ring entry.
 shared uint ringOwner[stageID==3 && rangeCoop!=0?RINGS*RING/32:1];
-// Adapter owning a tape word: raw, binary-coded and escape words go to 1.
+shared uint ringOwnerHi[stageID==3 && rangeCoop!=0?RINGS*RING/32:1];
+// Bit 45 gives the adapters four lanes: each owns a quarter of the contexts.
+bool coop4(){return (featureFlags2&8192u)!=0;}
+// Adapter owning a tape word: raw, binary-coded and escape words go to the
+// first adapter (bucket 0 of the parallel-adapter layouts).
 uint owner(uint word){
-    if((word&0xc0000000u)!=0x40000000u)return 1;
+    if((word&0xc0000000u)!=0x40000000u)return coop4()?0u:1u;
     uint pos=word&65535u;
-    return 1+((pos^(pos>>1))&1);
+    return coop4()?((pos^(pos>>1))&3u):1+((pos^(pos>>1))&1);
 }
 uint fixedSymbol(uint fl6,uint fh6,uint tail,bool first){
     return fl6|(fh6<<10)|(tail<<20)|(uint(first)<<30);
@@ -669,16 +673,16 @@ void tileCoop(uint index,uint lane){
     uvec2 at=start;
     uint m0=0,m1=0,j=0,n=0,fast=0,slow=0;
     bool done=false;
-    if(role==3){
+    if(role==(coop4()?6u:3u)){
         uint sb=at.y*(p.w/64)+at.x;
         m0=a[SB_MASK+2*sb];m1=a[SB_MASK+2*sb+1];
-        for(uint w=f;w<RINGS*RING/32;w+=S)ringOwner[w]=0;
+        for(uint w=f;w<RINGS*RING/32;w+=S){ringOwner[w]=0;if(coop4())ringOwnerHi[w]=0;}
     }
     barrier();
     for(uint k=0,b0=0,b1=RINGS-1,b2=RINGS-2,b3=1;;k++){
         // Buffers of this round: b0 fetch, b1 adapt, b2 code. The split coder
         // follows the range in b2 and adds up the low end of b3.
-        if(role==3){
+        if(role==(coop4()?6u:3u)){
             uint c=0;
             while(c<RING && !done){
                 if(j>=n){
@@ -700,19 +704,34 @@ void tileCoop(uint index,uint lane){
                 for(uint s=c+(f+S-c%S)%S;s<c+take;s+=S){
                     uint w=j+s-c,word=a[(w<8?fast:slow)+w];
                     ring[b0*RING+s]=word;
-                    if(owner(word)==2)atomicOr(ringOwner[b0*(RING/32)+s/32],1u<<(s&31));
+                    uint o=owner(word);
+                    if(coop4()){
+                        if((o&1u)!=0)atomicOr(ringOwner[b0*(RING/32)+s/32],1u<<(s&31));
+                        if((o&2u)!=0)atomicOr(ringOwnerHi[b0*(RING/32)+s/32],1u<<(s&31));
+                    }else if(o==2)atomicOr(ringOwner[b0*(RING/32)+s/32],1u<<(s&31));
                 }
                 c+=take;j+=take;
             }
             if(f==0)ringCount[b0]=c;
             // Buffer b2 was last read by the adapters before this barrier.
-            for(uint w=f;w<RING/32;w+=S)ringOwner[b2*(RING/32)+w]=0;
+            for(uint w=f;w<RING/32;w+=S){
+                ringOwner[b2*(RING/32)+w]=0;
+                if(coop4())ringOwnerHi[b2*(RING/32)+w]=0;
+            }
         }
-        if((role==1 || role==2) && f==0 && k>=1){
+        if(role>=1 && role<=(coop4()?4u:2u) && f==0 && k>=1){
             uint o=b1*RING,m=ringCount[b1];
             for(uint w=0;w<m;w+=32){
-                uint bits=ringOwner[o/32+w/32];
-                if(role==1)bits=~bits&(m-w>=32?~0u:(1u<<(m-w))-1u);
+                uint valid=m-w>=32?~0u:(1u<<(m-w))-1u;
+                uint bits;
+                if(coop4()){
+                    uint me=role-1u;
+                    uint lo=ringOwner[o/32+w/32],hi=ringOwnerHi[o/32+w/32];
+                    bits=((me&1u)!=0?lo:~lo)&((me&2u)!=0?hi:~hi)&valid;
+                }else{
+                    bits=ringOwner[o/32+w/32];
+                    if(role==1)bits=~bits&valid;
+                }
                 while(bits!=0){
                     uint i=o+w+findLSB(bits);
                     bits&=bits-1;
@@ -721,7 +740,7 @@ void tileCoop(uint index,uint lane){
             }
         }
         if(SPLIT_CODER){
-            if(role==4 && f==0 && k>=2){
+            if(role==(coop4()?5u:4u) && f==0 && k>=2){
                 uint o=b2*RING,m=ringCount[b2],to=(k&1)*RING;
                 for(uint i=0;i<m;i++)steps[to+i]=rangeStep(symbols[o+i]);
             }

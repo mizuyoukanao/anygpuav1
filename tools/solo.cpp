@@ -245,7 +245,7 @@ struct Solo{
         need(!(flags&(1u<<29)) || (flags&(1u<<25)), "Phase 8B requires Jev v2");
         need(!(flags&(1u<<30)) || (flags&(1u<<29)), "Phase 9 requires Phase 8B");
         need(!(flags&(1u<<31)) || (flags&~226492416u)==4061626279u, "Phase 10 requires the exact Phase 9 base");
-        need(!flagsHigh || (flagsHigh==1 && (flags&~226492416u)==4061626279u), "Phase 11 requires the exact Phase 10 base");
+        need(!flagsHigh || ((flagsHigh&~8192u)==1 && (flags&~226492416u)==4061626279u), "Phase 11 requires the exact Phase 10 base");
         need(!(flags&(1u<<27)) || !(flags&16777216), "choose one TX set");
         if((flags&16777216) && !(flags>>25)){
             if(const char *arg=std::getenv("SOLO_TX_RATIO"))txRatio=std::stoul(arg);
@@ -267,7 +267,7 @@ struct Solo{
         // adapters and the tape fetcher, plus the range follower in Phase 11.
         // Workgroup = that many times the reported size;
         // the shader follows the compiled subgroups and falls back itself.
-        const U rangeRoles=(flagsHigh&1)?5:4;
+        const U rangeRoles=(flagsHigh&1)?((flagsHigh&8192u)?7u:5u):4;
         const bool coopOk=(flags&1024) && lanes==1 && subgroupSize>=16 && subgroupSize<=64 &&
             (sub.supportedStages&VK_SHADER_STAGE_COMPUTE_BIT) && (sub.supportedOperations&VK_SUBGROUP_FEATURE_BASIC_BIT) &&
             rangeRoles*subgroupSize<=props.limits.maxComputeWorkGroupSize[0] && rangeRoles*subgroupSize<=props.limits.maxComputeWorkGroupInvocations;
@@ -547,7 +547,7 @@ struct Solo{
                     vkCmdPushConstants(cmd,pl,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof args,args);
                     U groups[]={key?count*th*4:jobs,pass?(syntaxJobs+63)/64:blocks,
                                 (syntaxJobs+63)/64,(count+lanes-1)/lanes,1,count,
-                                key?((flags&(32768|1u<<26))?blocks:1u):w/32*((height+31)/32),key?1u:(w*height/16+63)/64,jobs,1};
+                                key?((flags&(32768|1u<<26))?blocks:1u):w/32*((height+31)/32),key?1u:(w*height/32+63)/64,jobs,1};
                     const bool parts=queries && detail && i==0 && !key;
                     auto mark=[&](U k){
                         if(!parts)return;
