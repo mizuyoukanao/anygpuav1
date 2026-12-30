@@ -96,7 +96,7 @@ uint reconstructed(uint pos){return shared_a[nativeCurrent()+pos];}
 void horizontalMC(uvec2 b,uint side,ivec2 mv,uint lane){
     [[unroll]] for(uint pl=0;pl<3;pl++){
         uint uv=uint(pl!=0),n=side>>uv,pitch=haloPitch(uv);
-        ivec2 size=ivec2(p.w,p.height)>>uv,v=uv==0?2*mv:mv;
+        ivec2 size=ivec2(p.w,p.height-(p.limit>>8))>>uv,v=uv==0?2*mv:mv;
         if(((v.x|v.y)&7)==0)continue;
         ivec2 origin=ivec2(b)*(8>>uv)+(v>>3)-int(TAPS/2-1);
         for(uint j=lane;j<(n+HALO)*(pitch/4);j+=gl_WorkGroupSize.x){
@@ -162,10 +162,13 @@ ivec2 verticalMC(uint pl,uint side,uint i,ivec2 mv){
 int compoundPixel(uint pl,uint side,uint i,uint pos,uint w,ivec2 mv){
     ivec2 v=pl==0?2*mv:mv;
     int dx=v.x&7,dy=v.y&7;
-    uint addr=pos+uint((v.y>>3)*int(w)+(v.x>>3));
+    uint base=planeBase(pl),ch=(p.height-(p.limit>>8))>>uint(pl!=0);
+    int y=int((pos-base)/w)+(v.y>>3),x=int((pos-base)%w)+(v.x>>3);
+    uint row=uint(clamp(y,0,int(ch)-1));
+    uint addr=base+row*w+uint(x);
     if((dx|dy)==0)return int(routePixel(mcReference,addr))*16;
     if(tapFilter==0){
-        uint k=uint(dx!=0),j=addr+uint(dy!=0)*w;
+        uint k=uint(dx!=0),j=addr+uint(dy!=0)*(row+1u<ch?w:0u);
         int t=(8-dx)*int(routePixel(mcReference,addr))+dx*int(routePixel(mcReference,addr+k));
         int b=(8-dx)*int(routePixel(mcReference,j))+dx*int(routePixel(mcReference,j+k));
         return ((8-dy)*t+dy*b+2)>>2;
@@ -635,8 +638,11 @@ void transformBlock(uvec2 b,uint side,uint id,uint lane){
         ivec2 v=uv==0?2*mv:mv;
         bool planeTaps=useTaps && ((v.x|v.y)&7)!=0;
         if(isInter && !pair && !planeTaps){
-            uint addr=pos+uint((v.y>>3)*int(w)+(v.x>>3));
-            pred=bilinear(addr,w,uint(v.x&7),uint(v.y&7));
+            uint ch=(p.height-(p.limit>>8))>>uv;
+            int ry=min(int(xy.y)+int(v.y>>3),int(ch)-1);
+            uint addr=planeBase(pl)+uint(ry)*w+uint(int(xy.x)+int(v.x>>3));
+            // The second bilinear row repeats the last visible one.
+            pred=bilinear(addr,ry==int(ch)-1?0u:w,uint(v.x&7),uint(v.y&7));
         }
         if(planeTaps && !pair){
             ivec2 x=verticalMC(pl,side,i,mv),y=verticalMC(pl,side,i+2,mv);
@@ -709,7 +715,7 @@ void transformBlock(uvec2 b,uint side,uint id,uint lane){
         }
         if(perceptual() && pl==0 && rank>=12)zone+=qOffset(idx/64)*(rank>=32?5:2);
         if(trim && pl!=0 && pos!=0)zone+=balanced()?10:100;
-        uint limit=p.limit*dim*dim/64;
+        uint limit=(p.limit&255)*dim*dim/64;
         if(p.kbps!=0 && dim==16)limit=min(limit,inter()?(qualityPlus()?224u:128u):256u-qp()*3/4);
         // TX_32X32 uses the full 32-stride scan and a dequant shift
         // of one. Keep EOB below 1024 for the packed ten-bit field.

@@ -318,10 +318,10 @@ bool func_output(OUTPUT_INFO *oip) {
         return false;
     }
     if (oip->w < 64 || oip->w > 1920 || (oip->w % 64) != 0 ||
-        oip->h < 8 || oip->h > 1088 || (oip->h % 8) != 0) {
+        oip->h < 8 || oip->h > 1088 || (oip->h % 2) != 0) {
         wchar_t msg[256];
         std::swprintf(msg, 256,
-                      L"AnyGPU Solo AV1 supports width 64..1920 (multiple of 64) and height 8..1088 (multiple of 8).\n"
+                      L"AnyGPU Solo AV1 supports width 64..1920 (multiple of 64) and height 8..1088 (even).\n"
                       L"Current resolution: %dx%d (e.g. use 1920x1080 or 1280x720).",
                       oip->w, oip->h);
         showError(msg);

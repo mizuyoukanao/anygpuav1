@@ -774,7 +774,7 @@ static void runEncode(int argc,char **argv,Solo& gpu){
         need(w && w<=1920 && !(w%64) && h>=8 && h<=1088 && !(h%2) && n && n<=1000000 && q && q<256,"geometry/quantizer");
         const auto begin=Clock::now();
         if(!gpu.dev)gpu.start(std::stoul(argv[6]));
-        need(gpu.fmt.extended() || !(h%8),"legacy 8-bit 420 height requires a multiple of 8");
+        need((gpu.flags&1024) || !(h%8),"height must be a multiple of 8 without the v2 pipeline");
         const size_t frameBytes=gpu.fmt.bytes(w,h);
         bool pipeIn=std::string(argv[1])=="-",pipeOut=std::string(argv[2])=="-";
 #ifdef _WIN32

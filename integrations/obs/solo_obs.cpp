@@ -129,10 +129,10 @@ void *solo_obs_create(obs_data_t *s, obs_encoder_t *e) {
     uint32_t fps_num = (voi && voi->fps_num) ? voi->fps_num : 60u;
     uint32_t fps_den = (voi && voi->fps_den) ? voi->fps_den : 1u;
 
-    if (w < 64 || w > 1920 || (w % 64) != 0 || h < 8 || h > 1088 || (h % 8) != 0) {
+    if (w < 64 || w > 1920 || (w % 64) != 0 || h < 8 || h > 1088 || (h % 2) != 0) {
         char msg[256];
         std::snprintf(msg, sizeof(msg),
-                      "AnyGPU Solo AV1 requires width 64..1920 (multiple of 64) and height 8..1088 (multiple of 8); got %ux%u",
+                      "AnyGPU Solo AV1 requires width 64..1920 (multiple of 64) and height 8..1088 (even); got %ux%u",
                       w, h);
         obs_encoder_set_last_error(e, msg);
         blog(LOG_ERROR, "[anygpuav1_solo] %s", msg);

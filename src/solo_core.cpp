@@ -414,8 +414,9 @@ struct SoloEncoder {
 
         need(width >= 64 && width <= 1920 && (width % 64) == 0,
              "width must be 64..1920 and a multiple of 64");
-        need(height >= 8 && height <= 1088 && (height % (fmt.extended() ? 2 : 8)) == 0,
-             "height must be 8..1088, even for extended formats or a multiple of 8 for I420");
+        need(height >= 8 && height <= 1088 && (height % 2) == 0 &&
+             ((flags & 1024u) != 0u || (height % 8) == 0),
+             "height must be 8..1088 and even (a multiple of 8 without the v2 pipeline)");
         need(qindex >= 1 && qindex <= 255, "qindex must be 1..255");
         need(gop >= 1, "gop must be >= 1");
         need(zone >= 32 && zone <= 128, "deadzone must be 32..128");

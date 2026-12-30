@@ -414,7 +414,7 @@ void header(uint lane){
 #ifdef SOLO_EXT_FMT
         bits(10,4);bits(10,4);bits(p.w-1,11);bits(p.height-1-(p.limit>>8),11);
 #else
-        bits(10,4);bits(10,4);bits(p.w-1,11);bits(p.height-1,11);
+        bits(10,4);bits(10,4);bits(p.w-1,11);bits(p.height-1-(p.limit>>8),11);
 #endif
         bits(uint(filters())<<1,14); // frame ID, 64 SB, intra, inter, screen, superres, CDEF, restoration
 #ifdef SOLO_EXT_FMT

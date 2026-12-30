@@ -8,10 +8,8 @@ uint lfLevel(uint plane){
     return plane==0?(balanced()?level*3/2:level):level*3/4;
 }
 uint strengthCode(bool uv){
-#ifdef SOLO_EXT_FMT
     // A cropped final CDEF unit has no complete 8x8 direction grid.
     if((p.limit>>8)!=0)return 0;
-#endif
     uint q=qp();
     // Primary-only CDEF. Reserve chroma filtering for coarse quantizers.
     uint pri=uv?uint(max(0,int(q)-175))/20:uint(max(0,int(q)-65))/16;

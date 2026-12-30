@@ -11,8 +11,8 @@ def input_clip(args):
     if args.yuv:
         path = Path(args.yuv)
         w = args.width or {720:1280,1080:1920}.get(args.height)
-        if not w or not 64 <= w <= 1920 or w % 64 or not 8 <= args.height <= 1088 or args.height % 8:
-            raise ValueError('I420 width must be 64..1920 step 64, height 8..1088 step 8')
+        if not w or not 64 <= w <= 1920 or w % 64 or not 8 <= args.height <= 1088 or args.height % 2:
+            raise ValueError('I420 width must be 64..1920 step 64, height 8..1088 even')
         if path.stat().st_size < w * args.height * 3 // 2 * args.frames:
             raise ValueError('short I420 input')
         return path, w, sha(path)
