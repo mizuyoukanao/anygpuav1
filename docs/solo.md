@@ -20,14 +20,14 @@ Remove-Item Env:SOLO_BIT_DEPTH, Env:SOLO_CHROMA, Env:SOLO_FLAGS, Env:SOLO_KBPS
 ```
 
 - 平面入力は Y、U、V の順で行パディングなし。10-bit はリトルエンディアン 16-bit の下位 10 ビットを使う。`SOLO_P010=1` では 10-bit 4:2:0 の上位 10 ビットを使い、Y の後に UV 交互の面を読む。trace が 1 のとき `run.blocks` は常に同一深度・同一サンプリングの平面形式。
-- 幅は 64～1920 の 64 の倍数。高さは 8～1088。新しい 5 形式では偶数高に対応し、8 の倍数以外では末尾の行を複製して符号化し、表示高を保持して CDEF を無効にする。従来経路の高さは 8 の倍数。
+- 幅は 64～1920 の 64 の倍数。v0.16.0 の v2 プリセットは 8-bit 4:2:0 を含む全形式で高さ 8～1088 の偶数に対応する（例 `1600×900`）。8 の倍数以外では末尾の行を複製して符号化し、表示高を保持して CDEF を無効にする。v1 の高さは 8 の倍数。
 - 8-bit 4:2:0 は従来の SPIR-V とテーブルを使用。ほかの形式には `solo_v2_ext.spv` と `av1_tables_v2_ext.bin` が必要。Vulkan 1.1 の単一ストレージバッファに作業用 328 MiB を確保し、さらに入力・転送用メモリを使う。フィルター付き単一参照の v2 設定を使い、既定は Phase 11。旧経路専用の手動フラグには対応しない。
 - 拡張経路は動き探索の輝度を 8-bit に正規化し、予測・変換・再構成・ループフィルターは出力深度で処理する。輝度のイントラ判定は 7 モードの SAD、色差イントラは DC、CDEF は主方向のみ。4:2:2 は 4×8、8×16、16×32 の色差変換を使う。10-bit 量子化表と矩形スキャンは同梱済みの `tools/solo_tables.json` から生成する。
 - `python tools/solo_phase12.py conformance` で両 GPU の復号一致を検証できる。画質・速度の比較条件と制約は [Phase 12 測定結果](../results/solo-phase12/report.md) を参照。
 
 ## Phase 11 の推奨設定（画質・速度両立の主力）
 
-主力フラグは **`SOLO_FLAGS=8356593575`**（Phase 10 の `4061626279` + bit 32）。bit 32 はこの組合せでだけ使える。[測定結果](../results/solo-phase11/report.md)、[実験記録](../results/solo-phase11/experiments.md)
+主力フラグは **`SOLO_FLAGS=8356593575`**（Phase 10 の `4061626279` + bit 32）。既定の `SOLO_FLAGS_QUALITY` は変更していない。[測定結果](../results/solo-phase11/report.md)、[実験記録](../results/solo-phase11/experiments.md)
 
 ```powershell
 $env:SOLO_FLAGS='8356593575'
@@ -35,6 +35,7 @@ $env:SOLO_KBPS='8000'
 .\build\solo.exe input.yuv out.ivf 1920 1080 180 0 160 run 64 0 120 56
 ```
 
+- **v0.16.0 の追加実験**は Phase 11 に必要なビットを OR して指定する。16×16 の精密動き探索（bit 6）、修正済みの複合予測（bit 23、8-bit 4:2:0 のみ）、知覚 AQ（bit 26）、補間フィルター切替のマージン縮小（bit 37）、デブロック強化（bit 39）、協調レンジ符号化で CDF 更新を 4 並列にする COOP4（`1ULL << 45`）。bit 6・37・39・45 を加えると `35879923449831`。
 - **フラグは 64 ビット**: `SOLO_FLAGS` と C API の `flags` は `uint64_t`。シェーダには下位 32 ビットを `featureFlags`、上位を `featureFlags2` として渡す。既存の値の出力は変わらない。
 - **変更点**: 16×16 の半分だけを全探索して残りへ動きベクトルを伝搬、ブロックごとの SHARP / REGULAR 補間の切替、WHT によるイントラモード選択、構文化とレンジ符号化の高速化。
 - **高さ 720 以下**: 内蔵 GPU の 60 fps を優先し、補間の切替と WHT を省き、伝搬と探索を軽くし、キーフレームの容量を約 2.5 フレーム分に抑える。
@@ -204,7 +205,7 @@ ffmpeg -i source.mp4 -an -vf "fps=60,scale=1920:1080:flags=lanczos:out_range=tv:
 
 引数の順序は `input.yuv output.ivf width height frames device qindex trace-prefix [scan-limit [trace [gop [deadzone64]]]]`。入力または出力に `-` を指定すると stdin / stdout でバイナリ転送する。出力パイプには初期化後すぐに IVF ヘッダーを出し、1 枚ごとにフラッシュする。フレーム数をあらかじめ指定し、出力を読み取ること。バイナリを文字列化するシェルのパイプは使わない。`tools/pace_solo.py` は Python subprocess の使用例。
 
-- 幅は 64 の倍数で最大 1920、高さは 8 の倍数で最大 1088。検証の中心は 1280×720 と 1920×1080。60 fps 固定。フレーム数は 1～1000000。
+- 幅は 64 の倍数で最大 1920、高さは 8～1088 の偶数（v1 は 8 の倍数）。検証の中心は 1280×720 と 1920×1080。60 fps 固定。フレーム数は 1～1000000。
 - qindex は 1～255。大きいほど粗い。scan-limit は輝度 8×8 の走査順で残す係数数、1～64、既定 64。trace は 0 が既定、1 で確認用の再構成 I420 も prefix.blocks に保存する。GOP は既定 120、1 で全キーフレーム。deadzone64 は小さい係数の切り捨て閾値で量子化幅の 1/64 単位、32～128、既定 48。レート制御時の qindex は初期値とキーフレームの上限になる。
 - `SOLO_PROFILE=1` で追加の Vulkan タイムスタンプとホストの時間内訳を CSV に記録。`SOLO_LANES` は 1～64 で同一グループの並行タイル数を上書き。旧経路の既定は AMD 16、その他 1。`SOLO_UNCACHED=1` はホストキャッシュ優先を解除する診断用。すべて未設定で使うのが通常の動作。
 - 旧経路は 96 MiB と 4 MiB の device-local バッファと 10 MiB の coherent ホストバッファが必要。タイルや記号列の容量不足、2 MiB 以上のフレーム、GPU 異常などは停止して非ゼロ終了する。失敗時の途中までの出力は破棄する。CPU フォールバックはない。
@@ -255,6 +256,8 @@ python tools/solo_policy.py --device 0 --frames 60
 ```
 
 同梱の models/solo-route-v1.json はビルド時に形式とハッシュを確認し SPIR-V に埋め込む。再学習は PyTorch 2.2.2 CPU 環境で `python tools/train_solo.py` を実行し再ビルドする。推論用 PC に Python は不要。検証スクリプトでは NumPy も使う。長時間試験は pace_solo.py に --frames 36000 を指定。素材を 600 枚単位でループし、全編の復号検証と先頭 600 枚の画質評価を行う。
+
+`--batch` は同じ GPU・フラグでクリップごとに独立して符号化する。v0.16.0 では解像度変更後の最下段 8 行で前のクリップの動きベクトルを参照する問題を修正した。`tools/solo_common.py` は画質比較時に生 YUV 参照映像を BT.709 limited と明示し、意図しない RGB 経由の変換を防ぐ。
 
 検証にはローカルの実写 600 枚とメタデータ、libdav1d、libaom-av1、libvmaf 付き FFmpeg、ffprobe、検証レイヤーを使う。素材の準備は [recording.md](recording.md) を参照。各試験は results 直下の新規フォルダーに保存する。上流 A のビルド後、`python tools/compare_solo.py results/solo-xxxxxxxxxx` で実測した出力レートに近づけて比較できる。比較は CPU CLI の起動込み時間。GPU の total_fps は GPU 初期化からファイルのフラッシュまででプロセスの起動・破棄は含まない。厳密な同一条件の速度合格判定には使わない。
 

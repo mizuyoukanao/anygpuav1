@@ -56,4 +56,14 @@ if ($BuildTest) {
 }
 
 Copy-Item build/solo_av2.spv,build/av2_tables.bin -Destination $outDir -Force
+Copy-Item -LiteralPath integrations/obs/record_av2.lua -Destination $outDir -Force
+if (Test-Path -LiteralPath 'C:\msys64\mingw64\bin\g++.exe') {
+    $oldPath = $env:Path
+    try {
+        $env:Path = "C:\msys64\mingw64\bin;$oldPath"
+        & 'C:\msys64\mingw64\bin\g++.exe' -std=c++17 -Wall -Wextra -Werror -Isrc -Ibuild/obs-dev `
+            -isystem deps/obs-studio/libobs -fsyntax-only integrations/obs/solo_av2_obs.cpp
+        if ($LASTEXITCODE) { throw 'MinGW plugin syntax check failed' }
+    } finally { $env:Path = $oldPath }
+}
 Write-Host "Built $outDir/anygpuav2_solo.dll successfully."

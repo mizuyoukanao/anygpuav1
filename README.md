@@ -11,6 +11,12 @@
 
 ---
 
+## v0.16.0 の変更点
+
+- AV1 の v2 プリセットは CLI・C ABI・FFmpeg・OBS・AviUtl2 で高さ 8～1088 の偶数に対応します（例 `1600×900`）。旧 v1 の高さは 8 の倍数です。解像度が混在する `--batch` で前の動画の動きベクトルが残る問題を修正しました。
+- `SOLO_FLAGS_QUALITY = 8356593575` は据え置きです。[Phase 11 の追加実験](docs/solo.md)は個別に有効にできます。画質測定では `tools/solo_common.py` が生 YUV 参照映像に BT.709 limited を明示します。
+- [OBS Studio 33 の AV2 録画](docs/solo-av2-integrations.md)は AAC 音声付き MKV をリアルタイムに保存できます。MP4 を選ぶと停止時に再圧縮なしで自動変換します。`record_av2.lua` で開始・停止・切り替えのホットキーを設定できます。
+
 ## 主な特徴
 
 - **完全 GPU 単体エンコード（ゼロ先読み・超低遅延）**:
@@ -236,7 +242,7 @@ bash tools/build_obs_solo.sh
   - 1080p60・8 Mbps 実ウィンドウ再生で、NASM SIMD 有効化 `libdav2d`＋GPU YUV 表示（既定・4 スレッド）により平均 CPU 使用率を旧版 14.62% → **3.1〜3.6%（約 75〜79% 削減）** へ低減。
   - さらにエントロピー復号（MSAC）〜IDCT〜動き補償/イントラ〜デブロック〜CDEF を GPU 上で完結させる **純 Vulkan 1.1 Compute AV2 デコーダ**（`src/solo_av2_dec.comp`、FFmpeg 経由 **151.6 fps** / C-API 非同期 2 枚投入 **208.9 fps**・再生平均 CPU **4.84%**、`SOLO_AV2_DEC=gpu` で切替可・未対応フレームは自動 CPU フォールバック）も同梱しています。
 - **ビルド**: Windows は `pwsh -NoProfile -File tools/build_solo_av2.ps1`、Linux は `bash tools/build_solo_av2.sh --snapshot-only`。
-- **プラグイン統合 & ローカル再生**: AV2 共有 C-ABI コア（`src/solo_av2_api.h` / `src/solo_av2_core.cpp`）、**FFmpeg ネイティブ AV2 エンコーダ（`-c:v anygpu_solo_av2`）＋GPU/SIMD デコーダ＋`ffplay.exe` ローカル再生ランチャー（`tools/play_av2.cmd`）**、**AviUtl2 出力プラグイン（`anygpuav2_solo.auo2`）**、**OBS Studio 33 専用 OBU 録画プラグイン（`anygpuav2_solo.dll` + `record_av2.lua`）** を同梱しています。手順は [docs/solo-av2-integrations.md](docs/solo-av2-integrations.md) を参照してください。
+- **プラグイン統合 & ローカル再生**: AV2 共有 C-ABI コア（`src/solo_av2_api.h` / `src/solo_av2_core.cpp`）、**FFmpeg ネイティブ AV2 エンコーダ（`-c:v anygpu_solo_av2`）＋GPU/SIMD デコーダ＋`ffplay.exe` ローカル再生ランチャー（`tools/play_av2.cmd`）**、**AviUtl2 出力プラグイン（`anygpuav2_solo.auo2`）**、**OBS Studio 33 専用 MKV・MP4・OBU 録画プラグイン（`anygpuav2_solo.dll` + `record_av2.lua`）** を同梱しています。手順は [docs/solo-av2-integrations.md](docs/solo-av2-integrations.md) を参照してください。
 
 ---
 

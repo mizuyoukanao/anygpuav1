@@ -1,8 +1,15 @@
 // OBS Studio 30-33+ Pure-Vulkan-Compute Solo AV2 Encoder Plugin (Windows x64 & Linux x86-64).
-// Zero CPU codec, zero NVENC/AMF/QSV/FFmpeg/SVT-AV2 dependency.
+// Video encoding uses Vulkan. MP4 stream copy runs only after recording.
 #include <obs-module.h>
 #include "solo_av2_api.h"
 
+#include "av2_mkv_muxer.hpp"
+#include <util/pipe.h>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <memory>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -233,64 +240,265 @@ bool solo_obs_encode(void *data, struct encoder_frame *f, struct encoder_packet 
     return true;
 }
 
-// Dedicated output for one AV2 stream. Stock OBS muxers cannot handle AV2.
+namespace fs = std::filesystem;
+
+// A/V outputs in libobs 33 require an audio encoder even when the caller
+// requests only video (the capture flags argument is ignored). For legacy
+// callers without audio, supply timing ticks from a private silent mix.
+// No capture device, AAC encoder or dummy track in the file is involved.
+constexpr const char *clockId = "anygpuav2_video_clock";
+void registerClock() {
+    obs_encoder_info info{};
+    info.id = clockId;
+    info.type = OBS_ENCODER_AUDIO;
+    info.codec = "anygpuav2_clock";
+    info.caps = OBS_ENCODER_CAP_INTERNAL;
+    info.get_name = [](void *) { return "AnyGPU AV2 internal video clock"; };
+    info.create = [](obs_data_t *, obs_encoder_t *e) -> void * { return e; };
+    info.destroy = [](void *) {};
+    info.get_frame_size = [](void *) -> size_t { return AUDIO_OUTPUT_FRAMES; };
+    info.encode = [](void *, encoder_frame *frame, encoder_packet *pkt, bool *received) {
+        *received = frame != nullptr;
+        if (frame) {
+            pkt->type = OBS_ENCODER_AUDIO;
+            pkt->data = frame->data[0];
+            pkt->size = 1;
+            pkt->pts = pkt->dts = frame->pts;
+        }
+        return true;
+    };
+    obs_register_encoder(&info);
+}
+
+fs::path ffmpegPath() {
+#ifdef _WIN32
+    constexpr const char *name = "ffmpeg.exe";
+    if (const auto *env = _wgetenv(L"SOLO_AV2_FFMPEG"); env && *env) return fs::absolute(env);
+#else
+    constexpr const char *name = "ffmpeg";
+    if (const auto *env = std::getenv("SOLO_AV2_FFMPEG"); env && *env) return fs::absolute(env);
+#endif
+    const auto dir = fs::u8path(obs_get_module_binary_path(obs_current_module())).parent_path();
+    auto exe = dir / "anygpuav2_ffmpeg" / name;
+    if (!fs::is_regular_file(exe) && dir.filename() == "obs-solo-av2")
+        exe = dir.parent_path() / "av2-player" / name;
+    return exe;
+}
+
+void remux(const fs::path &source, const fs::path &dest) {
+    const auto exe = ffmpegPath();
+    if (!fs::is_regular_file(exe))
+        throw std::runtime_error("AV2 FFmpeg missing. Check anygpuav2_ffmpeg or SOLO_AV2_FFMPEG");
+    auto input = source.u8string(), output = dest.u8string();
+    blog(LOG_INFO, "[anygpuav2_solo] Remuxing %s with %s", input.c_str(), exe.u8string().c_str());
+    auto *args = os_process_args_create(exe.u8string().c_str());
+    for (const char *arg : {"-nostdin", "-v", "error", "-xerror", "-n", "-i", input.c_str(),
+                            "-map", "0", "-c", "copy", "-movflags", "+faststart", "-f", "mp4", output.c_str()})
+        os_process_args_add_arg(args, arg);
+    auto *pipe = os_process_pipe_create2(args, "r");
+    os_process_args_destroy(args);
+    if (!pipe) throw std::runtime_error("Cannot start AV2 FFmpeg");
+    uint8_t buf[1024];
+    while (size_t n = os_process_pipe_read_err(pipe, buf, sizeof(buf) - 1)) {
+        buf[n] = 0;
+        blog(LOG_ERROR, "[anygpuav2_solo] FFmpeg: %s", reinterpret_cast<char *>(buf));
+    }
+    if (os_process_pipe_destroy(pipe) != 0 || !fs::is_regular_file(dest) || !fs::file_size(dest))
+        throw std::runtime_error("AV2 MP4 remux failed");
+    std::error_code ec;
+    if (!fs::remove(source, ec))
+        blog(LOG_WARNING, "[anygpuav2_solo] Could not remove intermediate %s", input.c_str());
+}
+
 struct FileOutput {
     obs_output_t *output;
     std::mutex lock;
     FILE *file = nullptr;
+    std::unique_ptr<av2_mkv::Muxer> mux;
+    fs::path path, recording;
+    std::string format;
+    unsigned tracks[MAX_OUTPUT_AUDIO_ENCODERS]{};
+    audio_t *clockAudio = nullptr;
+    obs_encoder_t *clockEncoder = nullptr;
+    std::atomic<unsigned> ticks{0};
+
     explicit FileOutput(obs_output_t *o) : output(o) {}
-    ~FileOutput() { close(); }
+    ~FileOutput() {
+        close();
+        if (clockEncoder) obs_encoder_release(clockEncoder);
+        if (clockAudio) audio_output_close(clockAudio);
+    }
     bool close() {
-        std::lock_guard<std::mutex> guard(lock);
-        bool ok = !file || std::fclose(file) == 0;
+        mux.reset();
+        FILE *f = file;
         file = nullptr;
-        return ok;
+        return !f || std::fclose(f) == 0;
+    }
+    void error(const char *msg) const {
+        blog(LOG_ERROR, "[anygpuav2_solo] %s (%s)", msg, recording.u8string().c_str());
+        obs_output_set_last_error(output, msg);
+    }
+    void attachClock() {
+        if (!clockAudio) {
+            audio_output_info ai{};
+            ai.name = "AV2 video clock";
+            ai.samples_per_sec = 48000;
+            ai.speakers = SPEAKERS_MONO;
+            ai.format = AUDIO_FORMAT_FLOAT_PLANAR;
+            ai.input_param = this;
+            ai.input_callback = [](void *data, uint64_t start, uint64_t, uint64_t *ts,
+                                   uint32_t active, audio_output_data *) {
+                *ts = start;
+                if (active) ++static_cast<FileOutput *>(data)->ticks;
+                return true;
+            };
+            if (audio_output_open(&clockAudio, &ai) != AUDIO_OUTPUT_SUCCESS)
+                throw std::runtime_error("Cannot open video clock");
+        }
+        if (!clockEncoder) {
+            clockEncoder = obs_audio_encoder_create(clockId, "AV2 clock", nullptr, 0, nullptr);
+            if (!clockEncoder) throw std::runtime_error("Cannot create video clock");
+            obs_encoder_set_audio(clockEncoder, clockAudio);
+        }
+        ticks = 0;
+        obs_output_set_audio_encoder(output, clockEncoder, 0);
+    }
+
+    void open(obs_data_t *settings) {
+        const char *name = obs_data_get_string(settings, "path");
+        if (!name || !*name) throw std::runtime_error("Choose an AV2 recording path");
+        path = fs::absolute(fs::u8path(name));
+        format = obs_data_get_string(settings, "format");
+        if (format.empty()) format = path.extension().u8string();
+        if (!format.empty() && format.front() == '.') format.erase(0, 1);
+        for (auto &ch : format) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+        if (format != "mkv" && format != "mp4" && format != "obu")
+            throw std::runtime_error("Choose MKV, MP4 or OBU for AV2 recording");
+        recording = path;
+        if (format == "mp4") recording += ".tmp.mkv";
+        if (fs::exists(path) || fs::exists(recording))
+            throw std::runtime_error("AV2 recording already exists");
+        auto *video = obs_output_get_video_encoder(output);
+        if (!video || std::strcmp(obs_encoder_get_codec(video), "av2"))
+            throw std::runtime_error("AV2 video encoder required");
+        if (clockEncoder && obs_output_get_audio_encoder(output, 0) == clockEncoder)
+            obs_output_set_audio_encoder(output, nullptr, 0);
+        unsigned count = 0;
+        for (size_t i = 0; i < MAX_OUTPUT_AUDIO_ENCODERS; ++i) {
+            auto *audio = obs_output_get_audio_encoder(output, i);
+            if (audio && std::strcmp(obs_encoder_get_codec(audio), "aac"))
+                throw std::runtime_error("AV2 recording requires AAC audio");
+            tracks[i] = audio ? 2 + count++ : 0;
+        }
+        if (!count && !obs_output_can_begin_data_capture(output, OBS_OUTPUT_VIDEO)) attachClock();
+        if (!obs_output_can_begin_data_capture(output, 0) || !obs_output_initialize_encoders(output, 0))
+            throw std::runtime_error("Cannot initialize AV2 recording encoders");
+#ifdef _WIN32
+        file = _wfopen(recording.c_str(), L"wbx");
+#else
+        file = std::fopen(recording.c_str(), "wbx");
+#endif
+        if (!file) throw std::runtime_error("Cannot create AV2 recording");
+        if (format == "obu") return;
+        mux = std::make_unique<av2_mkv::Muxer>(file);
+        const auto *vi = video_output_get_info(obs_encoder_video(video));
+        uint8_t *extra = nullptr;
+        size_t n = 0;
+        if (!vi || !vi->fps_num || !vi->fps_den || !obs_encoder_get_extra_data(video, &extra, &n) ||
+            !extra || n < 4 || extra[0] || extra[1])
+            throw std::runtime_error("Missing AV2 configuration record");
+        mux->video(obs_encoder_get_width(video), obs_encoder_get_height(video),
+                   vi->fps_num, vi->fps_den, extra, n);
+        for (size_t i = 0; i < MAX_OUTPUT_AUDIO_ENCODERS; ++i) {
+            if (!tracks[i]) continue;
+            auto *a = obs_output_get_audio_encoder(output, i);
+            const auto rate = obs_encoder_get_sample_rate(a);
+            const auto channels = audio_output_get_channels(obs_encoder_audio(a));
+            const auto samples = obs_encoder_get_frame_size(a);
+            if (!rate || !channels || !samples || !obs_encoder_get_extra_data(a, &extra, &n) || !extra || n < 2)
+                throw std::runtime_error("Missing AAC AudioSpecificConfig");
+            mux->audio(tracks[i], rate, channels, samples, extra, n);
+        }
+        mux->begin();
     }
 };
 
 bool startFile(void *data) {
-    auto *s = static_cast<FileOutput *>(data);
-    auto *enc = obs_output_get_video_encoder(s->output);
-    if (!enc || std::strcmp(obs_encoder_get_codec(enc), "av2") ||
-        !obs_output_can_begin_data_capture(s->output, 0) ||
-        !obs_output_initialize_encoders(s->output, 0)) return false;
-    obs_data_t *settings = obs_output_get_settings(s->output);
-    const char *path = obs_data_get_string(settings, "path");
+    auto &s = *static_cast<FileOutput *>(data);
+    std::unique_ptr<obs_data_t, decltype(&obs_data_release)> settings(
+        obs_output_get_settings(s.output), obs_data_release);
     try {
-        if (path && std::filesystem::u8path(path).extension() == ".obu") {
-#ifdef _WIN32
-            s->file = _wfopen(std::filesystem::u8path(path).c_str(), L"wbx");
-#else
-            s->file = std::fopen(path, "wbx");
-#endif
+        s.open(settings.get());
+        if (!obs_output_begin_data_capture(s.output, 0)) throw std::runtime_error("Cannot start AV2 capture");
+        // libobs discards video received before the first paired audio tick.
+        if (s.clockEncoder && obs_output_get_audio_encoder(s.output, 0) == s.clockEncoder)
+            for (int i = 0; i < 250 && s.ticks < 2; ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        blog(LOG_INFO, "[anygpuav2_solo] Recording %s", s.recording.u8string().c_str());
+        return true;
+    } catch (const std::exception &e) {
+        s.error(e.what());
+        if (s.file) {
+            s.close();
+            std::error_code ec;
+            fs::remove(s.recording, ec);
         }
-    } catch (...) { s->file = nullptr; }
-    obs_data_release(settings);
-    if (!s->file) {
-        obs_output_set_last_error(s->output, "AV2 output requires a new writable .obu file");
         return false;
     }
-    if (obs_output_begin_data_capture(s->output, 0)) return true;
-    s->close();
-    return false;
 }
 
 void stopFile(void *data, uint64_t) {
-    auto *s = static_cast<FileOutput *>(data);
-    obs_output_end_data_capture(s->output);
-    if (!s->close()) obs_output_set_last_error(s->output, "AV2 file close failed");
+    auto &s = *static_cast<FileOutput *>(data);
+    try {
+        bool saved;
+        {
+            std::lock_guard<std::mutex> guard(s.lock);
+            saved = s.file != nullptr;
+            if (s.mux) s.mux->finish();
+            if (!s.close()) throw std::runtime_error("AV2 recording close failed");
+        }
+        // Do not hold the libobs packet callback (and the shared audio mix)
+        // while FFmpeg copies a potentially large recording.
+        if (saved) {
+            if (s.format == "mp4") remux(s.recording, s.path);
+            blog(LOG_INFO, "[anygpuav2_solo] Saved %s", s.path.u8string().c_str());
+        }
+    } catch (const std::exception &e) {
+        {
+            std::lock_guard<std::mutex> guard(s.lock);
+            s.close();
+        }
+        s.error(e.what());
+        if (s.format == "mp4")
+            blog(LOG_ERROR, "[anygpuav2_solo] Preserved MKV: %s", s.recording.u8string().c_str());
+        obs_output_signal_stop(s.output, OBS_OUTPUT_ERROR);
+        return;
+    }
+    obs_output_end_data_capture(s.output);
 }
 
 void writeFile(void *data, encoder_packet *pkt) {
-    auto *s = static_cast<FileOutput *>(data);
+    auto &s = *static_cast<FileOutput *>(data);
     {
-        std::lock_guard<std::mutex> guard(s->lock);
-        if (!s->file) return;
-        if (pkt && std::fwrite(pkt->data, 1, pkt->size, s->file) == pkt->size) return;
-        std::fclose(s->file);
-        s->file = nullptr;
+        std::lock_guard<std::mutex> guard(s.lock);
+        if (!s.file) return;
+        try {
+            if (!pkt || !pkt->data || !pkt->size) throw std::runtime_error("AV2 encoder failed");
+            const bool video = pkt->type == OBS_ENCODER_VIDEO;
+            if (s.mux) {
+                const auto track = video ? 1 : (pkt->track_idx < MAX_OUTPUT_AUDIO_ENCODERS ?
+                                                s.tracks[pkt->track_idx] : 0);
+                if (track) s.mux->packet(track, pkt->pts, pkt->timebase_den, pkt->keyframe, pkt->data, pkt->size);
+            } else if (video && std::fwrite(pkt->data, 1, pkt->size, s.file) != pkt->size) {
+                throw std::runtime_error("OBU write failed");
+            }
+            return;
+        } catch (const std::exception &e) {
+            s.close();
+            s.error(e.what());
+        }
     }
-    obs_output_signal_stop(s->output, pkt ? OBS_OUTPUT_ERROR : OBS_OUTPUT_ENCODE_ERROR);
+    obs_output_signal_stop(s.output, pkt ? OBS_OUTPUT_ERROR : OBS_OUTPUT_ENCODE_ERROR);
 }
 } // namespace
 
@@ -310,11 +518,13 @@ bool obs_module_load(void) {
     info.get_video_info = solo_obs_get_video_info;
     info.caps = OBS_ENCODER_CAP_DYN_BITRATE;
     obs_register_encoder(&info);
+    registerClock();
     obs_output_info file{};
     file.id = "anygpuav2_file_output";
-    file.flags = OBS_OUTPUT_ENCODED | OBS_OUTPUT_VIDEO;
+    file.flags = OBS_OUTPUT_ENCODED | OBS_OUTPUT_AV | OBS_OUTPUT_MULTI_TRACK;
+    file.encoded_audio_codecs = "aac";
     file.encoded_video_codecs = "av2";
-    file.get_name = [](void *) { return "AnyGPU AV2 Raw OBU"; };
+    file.get_name = [](void *) { return "AnyGPU AV2 Recording (MKV, MP4, OBU)"; };
     file.create = [](obs_data_t *, obs_output_t *o) -> void * { return new (std::nothrow) FileOutput(o); };
     file.destroy = [](void *s) { delete static_cast<FileOutput *>(s); };
     file.start = startFile;

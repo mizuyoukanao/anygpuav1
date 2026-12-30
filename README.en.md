@@ -11,6 +11,12 @@ Any GPU capable of Vulkan Compute—including older generations without hardware
 
 ---
 
+## What's new in v0.16.0
+
+- AV1 v2 presets accept any even height from 8 through 1088, including `1600×900`, in the CLI, C ABI, FFmpeg, OBS and AviUtl2. Legacy v1 requires a multiple of 8. Mixed-resolution `--batch` jobs no longer inherit motion vectors from earlier clips.
+- `SOLO_FLAGS_QUALITY` stays at `8356593575`. Optional Phase 11 flags enable thorough 16×16 ME (bit 6), compound prediction (23), perceptual AQ (26), a smaller filter-switch margin (37), stronger deblocking (39) and COOP4 (45). `tools/solo_common.py` now tags raw YUV references as limited-range BT.709 for quality measurements.
+- [OBS Studio 33](docs/solo-av2-integrations.md) records AV2 with AAC directly to MKV. Selecting MP4 automatically remuxes the recording with faststart on stop. Use `record_av2.lua` to assign start, stop and toggle hotkeys.
+
 ## Key Features
 
 - **100% GPU Compute Pipeline (Zero Lookahead, Ultra-Low Latency)**:
@@ -234,7 +240,7 @@ This repository also includes a standalone pure Vulkan 1.1 Compute **AV2 v1.0 (`
   - NASM SIMD `libdav2d` + GPU YUV texture presentation (default, 4 threads) cuts average 1080p60 playback CPU from 14.62% → **3.1–3.6% (~75–79% reduction)**.
   - Also includes a **pure Vulkan 1.1 Compute AV2 decoder** (`src/solo_av2_dec.comp`, tile-parallel MSAC → IDCT → MC/Intra → Deblock → CDEF on GPU, **151.6 fps** via FFmpeg / **208.9 fps** C-API 2-in-flight async, **4.84%** avg CPU, selectable via `SOLO_AV2_DEC=gpu` with seamless automatic CPU fallback).
 - **Build**: Windows `pwsh -NoProfile -File tools/build_solo_av2.ps1`; Linux `bash tools/build_solo_av2.sh --snapshot-only`.
-- **Plugins & Local Playback**: Includes the shared AV2 C-ABI core (`src/solo_av2_api.h` / `src/solo_av2_core.cpp`), **FFmpeg native AV2 encoder (`-c:v anygpu_solo_av2`) + GPU/SIMD AV2 decoder + standalone `ffplay.exe` player (`tools/play_av2.cmd`)**, **AviUtl2 output plugin (`anygpuav2_solo.auo2`)**, and **OBS Studio 33 dedicated OBU recording plugin (`anygpuav2_solo.dll` + `record_av2.lua`)**. See [docs/solo-av2-integrations.md](docs/solo-av2-integrations.md).
+- **Plugins & Local Playback**: Includes the shared AV2 C-ABI core (`src/solo_av2_api.h` / `src/solo_av2_core.cpp`), **FFmpeg native AV2 encoder (`-c:v anygpu_solo_av2`) + GPU/SIMD AV2 decoder + standalone `ffplay.exe` player (`tools/play_av2.cmd`)**, **AviUtl2 output plugin (`anygpuav2_solo.auo2`)**, and **OBS Studio 33 MKV, MP4 and OBU recording plugin (`anygpuav2_solo.dll` + `record_av2.lua`)**. See [docs/solo-av2-integrations.md](docs/solo-av2-integrations.md).
 
 ---
 

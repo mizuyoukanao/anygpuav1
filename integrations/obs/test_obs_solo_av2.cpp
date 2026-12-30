@@ -3,6 +3,7 @@
 // get_defaults, get_properties, create, get_extra_data, update, encode, destroy)
 // is exercised end-to-end without requiring an interactive OBS Studio GUI.
 #include <obs-module.h>
+#include <util/pipe.h>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -33,6 +34,7 @@ struct obs_encoder {
     uint32_t w = 1920, h = 1080;
     video_output *video = nullptr;
     std::string last_error;
+    void *instance = nullptr;
 };
 
 struct obs_output {
@@ -45,6 +47,27 @@ static obs_encoder_info g_registered{};
 static bool g_has_registered = false;
 
 extern "C" {
+obs_encoder_t *obs_output_get_audio_encoder(const obs_output_t *, size_t) { return nullptr; }
+void obs_output_set_audio_encoder(obs_output_t *, obs_encoder_t *, size_t) { std::abort(); }
+bool obs_encoder_get_extra_data(const obs_encoder_t *e, uint8_t **p, size_t *n) {
+    return g_registered.get_extra_data(e->instance, p, n);
+}
+audio_t *obs_encoder_audio(const obs_encoder_t *) { std::abort(); }
+uint32_t obs_encoder_get_sample_rate(const obs_encoder_t *) { std::abort(); }
+size_t obs_encoder_get_frame_size(const obs_encoder_t *) { std::abort(); }
+size_t audio_output_get_channels(const audio_t *) { std::abort(); }
+int audio_output_open(audio_t **, audio_output_info *) { std::abort(); }
+void audio_output_close(audio_t *) { std::abort(); }
+obs_encoder_t *obs_audio_encoder_create(const char *, const char *, obs_data_t *, size_t, obs_data_t *) { std::abort(); }
+void obs_encoder_set_audio(obs_encoder_t *, audio_t *) { std::abort(); }
+void obs_encoder_release(obs_encoder_t *) { std::abort(); }
+const char *obs_get_module_binary_path(obs_module_t *) { std::abort(); }
+os_process_args_t *os_process_args_create(const char *) { std::abort(); }
+void os_process_args_add_arg(os_process_args_t *, const char *) { std::abort(); }
+void os_process_args_destroy(os_process_args_t *) { std::abort(); }
+os_process_pipe_t *os_process_pipe_create2(const os_process_args_t *, const char *) { std::abort(); }
+size_t os_process_pipe_read_err(os_process_pipe_t *, uint8_t *, size_t) { std::abort(); }
+int os_process_pipe_destroy(os_process_pipe_t *) { std::abort(); }
 void obs_register_output_s(const obs_output_info *info, size_t) { writer = *info; }
 obs_encoder_t *obs_output_get_video_encoder(const obs_output_t *o) { return o->encoder; }
 const char *obs_encoder_get_codec(const obs_encoder_t *) { return g_registered.codec; }
@@ -65,6 +88,7 @@ void blog(int, const char *fmt, ...) {
     va_end(ap);
 }
 void obs_register_encoder_s(const struct obs_encoder_info *info, size_t) {
+    if (info->type != OBS_ENCODER_VIDEO) return;
     g_registered = *info;
     g_has_registered = true;
 }
@@ -142,8 +166,8 @@ int main(int argc, char **argv) {
     video_output vo{};
     vo.info.width = w;
     vo.info.height = h;
-    vo.info.fps_num = 60;
-    vo.info.fps_den = 1;
+    vo.info.fps_num = argc >= 9 ? std::strtoul(argv[8], nullptr, 10) : 60;
+    vo.info.fps_den = argc >= 10 ? std::strtoul(argv[9], nullptr, 10) : 1;
     vo.info.format = VIDEO_FORMAT_I420;
     vo.info.colorspace = VIDEO_CS_709;
     vo.info.range = VIDEO_RANGE_PARTIAL;
@@ -154,6 +178,7 @@ int main(int argc, char **argv) {
     enc_ctx.video = &vo;
 
     void *inst = g_registered.create(&settings, &enc_ctx);
+    enc_ctx.instance = inst;
     if (!inst) {
         std::fprintf(stderr, "create failed: %s\n", enc_ctx.last_error.c_str());
         return 1;
@@ -173,6 +198,8 @@ int main(int argc, char **argv) {
     output.encoder = &enc_ctx;
     output.settings.strs["path"] = out_path;
     if (!fin || !writer.id || std::strcmp(writer.id, "anygpuav2_file_output")) return 1;
+    if (writer.flags != (OBS_OUTPUT_AV | OBS_OUTPUT_ENCODED | OBS_OUTPUT_MULTI_TRACK) ||
+        std::strcmp(writer.encoded_audio_codecs, "aac") || std::strcmp(writer.encoded_video_codecs, "av2")) return 1;
     void *file = writer.create(&output.settings, &output);
     if (!file || !writer.start(file) || !output.active) return 1;
 
@@ -193,7 +220,7 @@ int main(int argc, char **argv) {
         ef.linesize[0] = w;
         ef.linesize[1] = w / 2;
         ef.linesize[2] = w / 2;
-        ef.pts = i;
+        ef.pts = (int64_t(i) + 1234567) * vo.info.fps_den;
         encoder_packet pkt{};
         bool received = false;
         if (!g_registered.encode(inst, &ef, &pkt, &received) || !received || pkt.size == 0) {

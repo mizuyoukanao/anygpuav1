@@ -75,15 +75,35 @@ Choose the AV2 plugin after restarting AviUtl2. OBU and IVF are video-only. MKV 
 
 ## OBS Studio 33
 
-**映像のみの専用録画**です。OBSを再起動し、「ツール → スクリプト → ＋」で `integrations\obs\record_av2.lua` を追加します。出力先を選択し、スクリプトの **Start AV2** と **Stop AV2** で録画します。ファイル名は日時付きで、既存ファイルは上書きしません。**Apply bitrate + force keyframe** でビットレートを更新し、次のフレームをキーにします。60 fps以外の録画には再生時に `-framerate` を指定します。
+**音声付き録画には MKV を推奨します。** OBS 標準の録画設定とは独立した専用出力です。OBS 標準の「録画開始」や配信には適用されません。
 
-OBS 33 uses its own FFmpeg libraries. Its standard MP4/FLV paths and bundled FFmpeg muxer cannot record or stream this codec. The separate `anygpuav2_file_output` accepts one AV2 video encoder and writes raw OBU. Load `record_av2.lua` under Tools → Scripts. For audio, mux a synchronized WAV separately using the local FFmpeg.
+1. インストール後に OBS を再起動し、「ツール → スクリプト → ＋」から下記の Lua を追加します。すでに同じスクリプトがある場合は再読み込みしてください。
+2. **Output folder** に保存先を設定し、**MKV (AV2 + AAC)**、**Enable audio**、**Audio track 1** を選びます。音声は既定で 192 kbps です。128、256、320 kbps も選べます。
+3. OBS の「オーディオの詳細プロパティ」で、録音するマイクやデスクトップ音声に選択したトラック（1～6）のチェックがあることを確認します。選択したミックスが無音なら録音も無音です。
+4. **Start AV2** で開始し、**Stop AV2** で終了します。保存先は OBS のログにも表示されます。「設定 → ホットキー」の **Start AV2 Recording**、**Stop AV2 Recording**、**Toggle AV2 Recording** にキーを割り当てれば、スクリプト画面を閉じて操作できます。
+5. 保存したファイルを `build\av2-player\play_av2.cmd` にドラッグして再生します。
 
-```powershell
-& $ff -f av2 -framerate 60 -i recording.obu -i audio.wav -c:v copy -c:a aac -b:a 192k -shortest recording.mp4
+```text
+C:\ProgramData\obs-studio\plugins\anygpuav2_solo\bin\64bit\record_av2.lua
 ```
 
-モジュール、シェーダー、表、Luaの配置先は `C:\ProgramData\obs-studio\plugins\anygpuav2_solo\bin\64bit\` です。OBSのエンコーダーIDは `anygpuav2_solo`、codecは `av2`。専用出力の `path` に新規の `.obu` ファイルを指定します。OBS 33の `encoder_frame` にはキー要求欄がないため、設定 `keyframe_request` の値を変えると次のフレームに反映します。
+映像は GPU 番号、quality / balanced / fast、CBR のビットレートまたは CQP の Qindex、キーフレーム間隔（0 なら約 2 秒）を指定できます。録画中に **Apply bitrate + force keyframe** を押すと CBR の目標値を更新し、次のフレームをキーにします。CQP ではキー要求のみ有効です。ほかの設定は次回の録画から反映されます。
+
+| 形式 | 録画と停止時の動作 |
+|---|---|
+| MKV（既定） | AV2 と任意の AAC を直接書き込みます。異常終了時にも書き込み済みの完全なブロックを再生できます。正常停止時に索引と再生時間を追加します。 |
+| MP4 | 同じフォルダーの `名前.mp4.tmp.mkv` に録画し、停止時に映像・音声を再圧縮せず MP4 にコピーします。処理が完了するまで待ってください。一時的に両方のファイル分の空き容量が必要です。 |
+| OBU | 映像のみ。時刻情報はありません。60 fps 以外の場合は再生時にフレームレートを明示します。 |
+
+MP4 変換が失敗したら、**残っている `.tmp.mkv` を保管**してください。そのまま再生できます。変換途中の MP4 があれば、復旧用に別のファイル名を指定します。録画時は既存ファイルを上書きしません。
+
+```powershell
+& .\build\av2-player\ffmpeg.exe -n -i "録画.mp4.tmp.mkv" -map 0 -c copy -movflags +faststart "復旧.mp4"
+```
+
+MP4 変換には環境変数 `SOLO_AV2_FFMPEG` で指定した実行ファイル、またはプラグインと同じ場所の `anygpuav2_ffmpeg\ffmpeg.exe` を使用します。開発用の `build\obs-solo-av2` から読み込んだ場合は `build\av2-player\ffmpeg.exe` も検索します。通常の PATH は検索しません。録画中は外部プログラムを起動しません。
+
+The dedicated output `anygpuav2_file_output` takes the `anygpuav2_solo` video encoder and up to six AAC encoders. Set `path` to a new file. Optional `format` (mkv, mp4, obu) overrides its extension. The Lua script uses one OBS mix and the built-in `ffmpeg_aac` encoder. OBS 33 requires an audio encoder on an A/V output, so video-only callers get an internal timing source that writes no audio. Matroska stores the complete OBS AV2 configuration record as `V_AV2` CodecPrivate and AAC AudioSpecificConfig as `A_AAC` CodecPrivate. PTS values share one origin, including AAC priming, and are rounded to milliseconds individually. A 48 kHz AAC stream can begin about 21 ms before the first video frame.
 
 ## ビルドと検証 / Build and verification
 
@@ -99,7 +119,7 @@ pwsh -File tools/install_av2_player.ps1 -Plugins
 python tools/verify_av2_integrations.py
 ```
 
-`-Plugins` を省くとプレーヤーのみ配置します。OBSの検証先を変更する場合は `--obs-bin "C:\Program Files\obs-studio\bin\64bit"` を指定します。Linux用は `bash tools/build_solo_av2_core.sh`、`bash tools/build_obs_solo_av2.sh` でビルドします。Linuxでの実行は未検証です。
+引数なしでプレーヤーのみ、`-Plugins` でプレーヤーと OBS・AviUtl2、`-ObsOnly` で OBS のみ配置します。`-ObsOnly` は既存の `build\av2-player` を使用します。使用中の旧 DLL は日時付きの `.bak` に退避します。OBS の検証先を変更する場合は `--obs-bin "C:\Program Files\obs-studio\bin\64bit"` を指定します。検証は OBS のプロファイルや実際のマイクに触れず、実際の libobs と合成したステレオ音声を使います。Linux 用は `bash tools/build_obs_solo_av2.sh` でビルドします。Linux での実行は未検証です。
 
 The C API in `src/solo_av2_api.h` returns one complete temporal unit per frame. Copy the packet before the next encode. The `av2C` payload remains valid until destroy. Two zero bytes encode version and count-minus-one, followed by the length-prefixed sequence OBU. A private frame-zero submission obtains this header. The first real frame resets GPU state.
 
