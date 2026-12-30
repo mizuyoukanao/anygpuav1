@@ -171,6 +171,17 @@ int compoundPixel(uint pl,uint side,uint i,uint pos,uint w,ivec2 mv){
         return ((8-dy)*t+dy*b+2)>>2;
     }
     uint at=lineBase(pl,side)+i,n=side>>uint(pl!=0);
+    if(phase11()){
+        // Eight-tap halo: the block row sits at halo index 3 and the line is x16.
+        if(dy==0)return lineAt(at+3*n);
+        uvec2 taps=packedTaps(dy);
+        int sum=0;
+        [[unroll]] for(int k=0;k<8;k++){
+            if((k==0 || k==7) && !sharpMC)continue;
+            sum+=bitfieldExtract(int(taps[k>>2]),8*(k&3),8)*lineAt(at+k*n);
+        }
+        return (sum+32)>>6;
+    }
     if(dy==0)return lineAt(at+2*n);
     int sum=0;
     [[unroll]] for(int k=0;k<6;k++)sum+=tap(dy,k)*lineAt(at+k*n);
@@ -442,7 +453,9 @@ shared uint bestEnd[3],lastRank[3];
 uint inverseScan(uint dim){return dim==32?Inv_Scan_32x32:dim==16?Inv_Scan_16x16:dim==8?Inv_Scan_8x8:Inv_Scan_4x4;}
 void quantize10(uint idx,uint side,uint lane,bool isInter){
     uint area=side*side,m=area/64,scale=frameScale();
-    int dc=int(src[Dc_Qlookup+qp()]),ac=int(src[Ac_Qlookup+qp()]);
+    // The signalled per-SB delta_q must steer the quantizer and reconstruction.
+    uint q=aq()?uint(int(qp())+4*qOffset(idx/64)):qp();
+    int dc=int(src[Dc_Qlookup+q]),ac=int(src[Ac_Qlookup+q]);
     if(lane<3){bestEnd[lane]=0;ends[lane]=0;lastRank[lane]=0;}
     barrier();
     for(uint j=lane;j<area*3/2;j+=gl_WorkGroupSize.x){

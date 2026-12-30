@@ -36,6 +36,10 @@ void propagate(uint id,uint lane){
         else if(valid && all(greaterThanEqual(nb,ivec2(0))) && all(lessThanEqual(nb+2,ivec2(p.w,p.height)/8))){
             uint at=cell(uvec2(nb));
             c=uvec2(a[MV+at],a[REF_ID+at]+1);
+            // A compound neighbour's first vector references LAST; the second
+            // vector has no slot in this single-reference field. The block's
+            // own candidate (k==0) keeps its compound state.
+            if(k!=0 && c.y==3)c.y=1;
         }
         cand[base8+k]=c;
     }
@@ -61,7 +65,7 @@ void propagate(uint id,uint lane){
     if(lane%32==0 && valid){
         k=winners[half2]&7;
         a[MV+idx]=cand[base8+k].x;a[REF_ID+idx]=cand[base8+k].y-1;
-        a[FILTER+idx+1]=quadCost[lane+4*k];
+        a[QUADCOST+idx]=quadCost[lane+4*k];
     }
 }
 shared uint halo[stageID==20?105:1],source[stageID==20?64:1];
@@ -72,7 +76,7 @@ void decide(uint id,uint lane){
     uint idx=cell(b),step=src[Ac_Qlookup+qp()];
     ivec2 xy=ivec2(b)*8,size=ivec2(p.w,p.height);
     uvec2 own=uvec2(a[MV+idx],a[REF_ID+idx]);
-    uint cost=a[FILTER+idx+1],sharp=0;
+    uint cost=a[QUADCOST+idx],sharp=0;
     ivec2 v=unpackMV(own.x);
     source[lane]=SOURCE_WORD(SRC+(uint(xy.y)+lane/4)*(p.w/4)+uint(xy.x)/4+lane%4);
     // Residuals this small vanish in the quantizer with either filter.

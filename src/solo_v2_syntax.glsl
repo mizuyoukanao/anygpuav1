@@ -154,17 +154,20 @@ void writeDelta(uint mv,uint predictor){
     component(delta.x,MvAxis1);
 }
 // AV1 switchable filter: a zero global vector never signals one.
-uint codedFilter(uint idx){return (a[MODE+idx]&7)==1?0:2*a[FILTER+idx];}
+uint codedFilter(uint idx){uint mode=a[MODE+idx]&7;return (refId(idx)==2?mode==6:mode==1)?0:2*a[FILTER+idx];}
 void filterSyntax(uvec2 b,uvec2 local,uint idx){
-    if(!phase11() || (a[MODE+idx]&7)==1)return;
+    uint mode=a[MODE+idx]&7;
+    // The decoder skips the filter symbol for GLOBALMV (single) and GLOBALMV_GLOBALMV (compound).
+    if(!phase11() || (refId(idx)==2?mode==6:mode==1))return;
+    uint r0=refId(idx)==1?1u:0u,comp=uint(refId(idx)==2);
     uint side[2]=uint[](3u,3u);
     for(uint axis=0;axis<2;axis++)if(local[axis]!=0){
         uvec2 nb=b;--nb[axis];
         uint at=leaf(nb);
-        if(a[INTRA+at]==0 && refId(at)==refId(idx))side[axis]=codedFilter(at);
+        if(a[INTRA+at]==0 && (refId(at)==2 || refId(at)==r0))side[axis]=codedFilter(at);
     }
     uint ctx=side[0]==side[1]?side[0]:side[0]==3?side[1]:side[1]==3?side[0]:3;
-    sym(InterpFilter+2*ctx,codedFilter(idx),3);
+    sym(InterpFilter+2*(4u*comp+ctx),codedFilter(idx),3);
 }
 void interSyntax(uvec2 b,uvec2 local,uint n,uint idx){
     uint data=a[MODE+idx],mode=data&7,num=(data>>4)&15,nearest=(data>>8)&15;
@@ -377,7 +380,10 @@ void coefficients(uvec2 b,uvec2 local,uint idx,uint plane,uint side){
 // count the tokens of equal shares of the levels and signs, a prefix sum
 // places them, and the shares are then written independently. The header of
 // each plane goes through shared memory because it precedes the levels.
-const uint HEAVY_JOBS=PRED2,HEAVY_EOB=48;
+// The job list must not share PRED2: compound interSyntax reads PRED2 cells
+// in the same stage the syntax workgroups append to the list. QUADCOST is
+// dead after the motion passes (and equals PRED2 when compound is off).
+const uint HEAVY_JOBS=QUADCOST,HEAVY_EOB=48;
 shared uint headCount[stageID==2?3:1],share[stageID==2?64:1],planeTokens[stageID==2?3:1];
 shared int signSum[stageID==2?3:1];
 void place(uint j,uint word){a[(j<8?head:tape)+j]=word;}

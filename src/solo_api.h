@@ -10,6 +10,7 @@ extern "C" {
 
 /* Verified Solo GPU AV1 preset flag masks (64-bit; every mask up to Phase 10 fits in 32 bits) */
 #define SOLO_FLAGS_PHASE11  8356593575ull /* Phase 11: propagated motion field, switchable SHARP filter, parallel tokens */
+#define SOLO_FLAGS_EXPERIMENT 226492416u /* optional Phase 11 additions: compound (23), TX set (24/27), perceptual AQ (26) */
 #define SOLO_FLAGS_PHASE10   4061626279u /* Phase 10: context-aware RD quantizer, layered quality, donor-tile CDFs */
 #define SOLO_FLAGS_PHASE9    1914142631u /* Phase 9: unlocked 256px ME, 7-mode Intra, 5-mode Chroma, proj GOLDEN, Wave64 CDEF */
 #define SOLO_FLAGS_QUALITY   SOLO_FLAGS_PHASE11

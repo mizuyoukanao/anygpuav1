@@ -75,8 +75,9 @@ const uint CONSENSUS=WIDE_JOBS+2048,TRACE_BASE=2300000;
 // Phase 10 frame-local values: tile size field width, inherited CDF tile.
 const uint TILE_FIELD=CTRL+50,CDF_TILE=CTRL+51,HEAVY_INDIRECT=CTRL+52,KEY_FLOOR=CTRL+55;
 const uint MV2=CONSENSUS+8704,PRED2=MV2+CELLS,TX_TYPE=PRED2+CELLS;
-// Phase 11 never codes compound blocks, so their vector slots are free.
-const uint FILTER=MV2;
+// Compound blocks use MV2, so phase 11 filter flags take the free tail.
+const uint FILTER=compoundEnable!=0?TX_TYPE+CELLS:MV2;
+const uint QUADCOST=FILTER+CELLS;
 bool jev(){return (featureFlags&7864320)!=0;}
 bool adaptive(){return (featureFlags&3145728)!=0;}
 bool guarded(){return (featureFlags&2097152)!=0;}

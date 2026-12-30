@@ -257,10 +257,12 @@ def build(tables, target, ext=False):
                     mark(name, len(bank))
                 for x in vals:
                     pack([x])
-            # Phase 11, single-reference contexts of SVT default_switchable_interp_cdf.
+            # Phase 11 switchable interp filter contexts: four single-reference
+            # then four compound (SVT default_switchable_interp_cdf).
             if not q:
                 mark('InterpFilter', len(bank))
-            for row in [[31935,32720],[5568,32719],[422,2938],[28244,32608]]:
+            for row in [[31935,32720],[5568,32719],[422,2938],[28244,32608],
+                        [31206,31953],[4862,32121],[770,1152],[20889,25637]]:
                 pack(row)
             if not q:
                 mark('MvJoint', len(bank))
