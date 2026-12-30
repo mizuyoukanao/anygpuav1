@@ -32,8 +32,8 @@ if [[ ! -f ffbuild/config.mak || "${1:-}" == configure ]] || ! grep -q "^#define
       --enable-muxer=ivf,mp4,matroska,webm,null,av2,md5,rawvideo \
       --enable-parser=av1,aac --enable-bsf=av1_metadata,extract_extradata \
       --enable-filter=buffer,buffersink,format,null,scale,abuffer,abuffersink,aformat,anull,aresample,transpose,hflip,vflip,rotate,crop \
-      --extra-cflags="-I$root/src -I$root/deps/dav2d/include" \
-      --extra-ldflags="-L$bld_dir -L$dav/src" \
+      --extra-cflags="-I../../src -I../../deps/dav2d/include" \
+      --extra-ldflags="-L. -L../dav2d-mingw/src" \
       --extra-libs="-lsolo_core -lsolo_av2_core -lsolo_av2_dec -ldav2d -lstdc++ -lvulkan-1" > configure.log 2>&1
 fi
 # Re-link after changes to either static core.

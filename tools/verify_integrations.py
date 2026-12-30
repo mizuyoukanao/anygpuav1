@@ -132,6 +132,29 @@ def extended(ff, probe, obs, host, module):
             print("CHECK extended",pixel,"PASS",flush=True)
 
 
+def check_mixed_batch(solo, clip, env):
+    # The 8-pixel tail of a padded 900p clip has no 16x16 parent.
+    # Use moving footage past frame 1, when the spatial ME seed becomes active.
+    with tempfile.TemporaryDirectory(dir=BUILD) as folder:
+        work = pathlib.Path(folder)
+        decoder = find_decode_ffmpeg()
+        assert decoder, "external FFmpeg required"
+        run([decoder, "-v", "error", "-f", "rawvideo", "-pix_fmt", "yuv420p",
+             "-s", "1920x1080", "-i", clip, "-vf", "scale=1600:900:flags=bicubic",
+             "-frames:v", "10", work / "small.yuv"])
+        opts = dict(env, SOLO_DIR=str(ROOT))
+        large = os.path.relpath(clip, work)
+        args = "1600 900 10 0 160 small 64 0 120 48"
+        (work / "jobs.txt").write_text(
+            f"{large} large.ivf 1920 1080 10 0 160 large 64 0 120 48 8000\n"
+            f"small.yuv batch.ivf {args} 8000\n")
+        subprocess.run([solo, "small.yuv", "single.ivf", *args.split()],
+                       cwd=work, env=opts, check=True)
+        subprocess.run([solo, "--batch", "jobs.txt"], cwd=work, env=opts, check=True)
+        assert (work / "single.ivf").read_bytes() == (work / "batch.ivf").read_bytes()
+        print("CHECK [1080p then 900p batch vs standalone]: PASS")
+
+
 def main():
     clip = BUILD / "real" / "captureB.yuv"
     assert clip.exists(), f"Missing {clip}"
@@ -160,6 +183,7 @@ def main():
         env_ref = os.environ.copy()
         env_ref["SOLO_FLAGS"] = "8356593575"
         env_ref["SOLO_KBPS"] = "8000"
+        check_mixed_batch(solo_exe, clip, env_ref)
         run([solo_exe, clip, BUILD / "v_ref.ivf", "1920", "1080", "180", "0", "160", BUILD / "v_ref"], env=env_ref)
         ref_hdr, ref_pkts = parse_ivf(BUILD / "v_ref.ivf")
         assert len(ref_pkts) == 180

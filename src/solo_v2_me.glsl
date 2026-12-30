@@ -368,7 +368,10 @@ void refine(uint id,uint lane){
         seeds[4]=coarseAt(c+ivec2(1,0));seeds[5]=coarseAt(c+ivec2(0,1));
         seeds[6]=unpackMV(a[at]);
         // Use the free 8th seed slot for race-free previous-frame spatial neighbor MV.
-        seeds[7]=(phase9() && (p.frame%p.gop)>1 && b.x>=2)?unpackMV(a[PARENT+cell(b-uvec2(2,0))]):seeds[6];
+        // route() only records 16x16 parents. The last 8-pixel row has
+        // no parent and its slot may still belong to a larger batch clip.
+        seeds[7]=(phase9() && (p.frame%p.gop)>1 && b.x>=2)
+            ?(n==16?unpackMV(a[PARENT+cell(b-uvec2(2,0))]):ivec2(0)):seeds[6];
     }
     uint row=lane/8,col=lane%8;
     if(row<uint(n/2) && col<uint(n/2)){
