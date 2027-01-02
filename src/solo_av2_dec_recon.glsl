@@ -11,6 +11,14 @@ void inverseBlock(){
         if(e==0u)continue;
         uint lg=blkSize(b)+(pl==0u?3u:2u),n=1u<<lg;
         uvec2 o=c*(pl==0u?8u:4u);
+        if(pl==0u && (word&EOB_IDTX)!=0u){
+            for(uint i=lane*2u;i<n*n;i+=2u*GX){
+                uint x=o.x+i%n,y=o.y+i/n;
+                a[levelWord(pl,x,y)]=packLevels(inverseIdentity(levelAt(pl,x,y),dq,lg),
+                                                 inverseIdentity(levelAt(pl,x+1u,y),dq,lg));
+            }
+            continue;
+        }
         ivec2 shift=DCT_SHIFT[lg-2u];
         if(lane<n){
             INVERSE(lg,dequantize(levelAt(pl,o.x+k,o.y+lane),dq,lg),
@@ -31,16 +39,25 @@ void decodeInter(){
     uint lane=gl_LocalInvocationID.x;
     if(lane<16u){
         uvec2 c=cell+uvec2(lane&3u,lane>>2);
-        tSize[lane]=blkSize(blockAt(c));tMv[lane]=a[MV+cellIndex(c)];
+        uint b=blockAt(c),mv=a[MV+cellIndex(c)];
+        tSize[lane]=blkSize(b);tOwner[lane]=lane;
+        tGold[lane]=b&(BLK_GOLD|BLK_COMP);
+        tMv[lane]=(b&BLK_GOLD)!=0u?0u:mv;
+        tAnchor[lane]=(b&BLK_COMP)!=0u?a[MV2+cellIndex(c)]:(b&BLK_GOLD)!=0u?mv:0u;
     }
     barrier();
-    predictInter(lane,cell);
+    predictInter(lane,cell,false);
+    if(GOLDEN && twoRefs()){
+        uint hasAnchor=0u;
+        for(uint k=0u;k<16u;k++)hasAnchor|=tGold[k];
+        if(hasAnchor!=0u)predictInter(lane,cell,true);
+    }
     for(uint i=lane*4u;i<1536u;i+=4u*GX){
         uint pl=planeOf(i),r=i-regionOffset(pl),w=regionWidth(pl);
         uvec2 o=cell*planeCells(pl)+uvec2(r%w,r/w);
         uint b=blockAt(o/planeCells(pl)),word=0u;
         if((b&BLK_INTER)==0u)continue;
-        uint pred=(b&BLK_GOLD)!=0u?a[pixelWord(F_GOLD,pl,o.x,o.y)]:tPred[i>>2];
+        uint pred=tPred[i>>2];
         if((b&BLK_SKIP)!=0u){
             a[pixelWord(F_REC,pl,o.x,o.y)]=pred;
             continue;
@@ -68,20 +85,25 @@ void decodeIntra(){
         bool bl=left && codedBefore(ivec2(c)+ivec2(-1,span),c,tile);
         loadEdges(lane,cell,c*8u,int(n),top,left,ar,bl,!bl || (span==1u && off.y==0u));
         barrier();
-        for(uint t=lane*4u;t<n*n*3u/2u;t+=4u*GX){
-            uint pl=t<n*n?0u:t<n*n*5u/4u?1u:2u,m=pl==0u?n:n/2u;
-            uint r=pl==0u?t:t-n*n-(pl-1u)*m*m,x=r%m,y=r/m;
-            int dc=edgeAverage(pl,int(m),top,left);
-            uvec2 o=c*planeCells(pl)+uvec2(x,y),local=off*planeCells(pl)+uvec2(x,y);
-            uint word=0u;
-            for(uint k=0u;k<4u;k++){
-                int v=intraPixel(pl==0u?blkY(b):blkUV(b),pl,int(x+k),int(y),int(m),top,left,dc);
-                v=clamp(v+levelAt(pl,o.x+k,o.y),0,255);
-                iRec[planeOffset(pl)+local.y*planeWidth(pl)+local.x+k]=v;
-                word|=uint(v)<<(8u*k);
+        bool cfl=USE_CFL && blkUV(b)==M_CFL;
+        if(cfl && lane==0u)cflDc=cflEdge(cell,c*8u,int(n),top,left);
+        for(uint pass=0u;pass<(cfl?2u:1u);pass++){
+            for(uint t=lane*4u+pass*n*n;t<(cfl && pass==0u?n*n:n*n*3u/2u);t+=4u*GX){
+                uint pl=t<n*n?0u:t<n*n*5u/4u?1u:2u,m=pl==0u?n:n/2u;
+                uint r=pl==0u?t:t-n*n-(pl-1u)*m*m,x=r%m,y=r/m;
+                int dc=edgeAverage(pl,int(m),top,left);
+                uvec2 o=c*planeCells(pl)+uvec2(x,y),local=off*planeCells(pl)+uvec2(x,y);
+                uint word=0u;
+                for(uint k=0u;k<4u;k++){
+                    int v=cfl && pl!=0u?cflPixel(dc,cflAC((local+uvec2(k,0))*2u),cflSlope(b,pl)):
+                        intraPixel(pl==0u?blkY(b):blkUV(b),pl,int(x+k),int(y),int(m),top,left,dc);
+                    v=clamp(v+levelAt(pl,o.x+k,o.y),0,255);
+                    iRec[planeOffset(pl)+local.y*planeWidth(pl)+local.x+k]=v;
+                    word|=uint(v)<<(8u*k);
+                }
+                a[pixelWord(F_REC,pl,o.x,o.y)]=word;
             }
-            a[pixelWord(F_REC,pl,o.x,o.y)]=word;
+            barrier();
         }
-        barrier();
     }
 }

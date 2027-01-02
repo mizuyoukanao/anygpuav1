@@ -36,13 +36,14 @@ constexpr uint32_t IN_TILES = 16256, IN_PICTURE = 16384, H_STREAM = 64;
 
 enum Stage : uint32_t {
     BEGIN, INGEST, PYRAMID, COARSE, MIDDLE, INTEGER, PARTITION, SUBPEL, INTER, SKIPMERGE, INTRA,
-    DEBLOCK, CDEF, MVPRED, MODES, COEFS, RANGE, HEADER, PACK, RATE, COMPACT, STAGES
+    DEBLOCK, CDEF, MVPRED, MODES, COEFS, RANGE, HEADER, PACK, RATE, COMPACT, CC_STATS, CC_FIT, CC_APPLY, STAGES
 };
 const char* const STAGE_NAMES[STAGES] = {
     "begin", "ingest", "pyramid", "coarse", "middle", "integer", "partition", "subpel", "inter",
-    "skipmerge", "intra", "deblock", "cdef", "mvpred", "modes", "coefs", "range", "header", "pack", "rate", "compact"};
+    "skipmerge", "intra", "deblock", "cdef", "mvpred", "modes", "coefs", "range", "header", "pack", "rate", "compact",
+    "cc-stats", "cc-fit", "cc-apply"};
 // Invocations per workgroup.
-const uint32_t STAGE_LANES[STAGES] = {1, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 160, 1, 64, 1, 64};
+const uint32_t STAGE_LANES[STAGES] = {1, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 160, 1, 64, 1, 64, 64, 64, 64};
 
 struct Push { uint32_t frame, inter, q, kbps, wave, gop, pos, fps; };
 
@@ -257,10 +258,10 @@ void Encoder::plan() {
     const uint64_t pyramid = framesAt + 6ull * frameWords;
     const uint64_t blk = pyramid + 2ull * (lumaWords / 16 + lumaWords / 64);
     const uint64_t me = blk + 5 * c, levels = me + 3 * c, counts = levels + 4ull * frameWords / 2;
-    const uint64_t tokens = counts + 4 * c, stream = tokens + (48 + 264 + 72 + 72) * c;
+    const uint64_t tokens = counts + 4 * c, stream = tokens + (72 + 264 + 72 + 72) * c;
     levelsAt = levels;
     blocksAt = blk;
-    arenaWords = opt.decode ? counts + 2ull * tiles * cdf : stream + 64 * c + 2ull * tiles * cdf + c / 64 + 456 * c + 16;
+    arenaWords = opt.decode ? counts + 2ull * tiles * cdf : stream + 64 * c + 2ull * tiles * cdf + c / 64 + 480 * c + 16;
 }
 
 Buffer Encoder::createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, int kind) {
@@ -409,7 +410,8 @@ void Encoder::createPipelines() {
     const auto work = [&] {
         for (uint32_t i; (i = next++) < STAGES;) {
             if (opt.decode && i != BEGIN && i != RANGE && i != COEFS && i != INTER &&
-                i != INTRA && i != DEBLOCK && i != CDEF && i != INGEST) continue;
+                i != INTRA && i != DEBLOCK && i != CDEF && i != INGEST && i != CC_APPLY) continue;
+            if (i >= CC_STATS && !(opt.tools & 8192)) continue;
             const VkResult r = vkCreateComputePipelines(device, cache, 1, &infos[i], nullptr, &pipelines[i]);
             if (r != VK_SUCCESS) result = r;
         }
@@ -523,7 +525,7 @@ void Encoder::record(Slot& s, uint32_t frame) {
     if (opt.decode && frame >= SLOTS) {
         // The immutable tables and geometry already reside in this slot.
         const VkBufferCopy copies[] = {
-            {8192 * 4, 8192 * 4, tiles * 8},
+            {8192 * 4, 8192 * 4, (tiles + 1) * 8},
             {IN_PICTURE * 4, IN_PICTURE * 4, (packetBytes + 3) & ~size_t(3)}
         };
         vkCmdCopyBuffer(s.cmd, s.staging.buffer, s.input.buffer, 2, copies);
@@ -561,6 +563,7 @@ void Encoder::record(Slot& s, uint32_t frame) {
             runLinear(DEBLOCK, frameWords / 4, 1); stamp(DEBLOCK);
         }
         if ((opt.tools & 3) != 1) { run(CDEF, pw / 64, ph / 64); stamp(CDEF); }
+        if (opt.tools & 8192) { run(CC_APPLY, pw / 64, ph / 64); stamp(CC_APPLY); }
         if ((opt.tools & 16) && !(push.pos & 15)) runLinear(INGEST, frameWords, 1);
         barrier(CS, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT | TR,
                 VK_ACCESS_HOST_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
@@ -602,15 +605,21 @@ void Encoder::record(Slot& s, uint32_t frame) {
         }
         if (inter) { runLinear(MVPRED, cells); stamp(MVPRED); }
         if (opt.tools & 1) {
-            runLinear(DEBLOCK, uint64_t(frameWords) / 4, 1, opt.profile);
+            runLinear(DEBLOCK, uint64_t(frameWords) / 4, 1, opt.profile || (opt.tools & 8192));
             stamp(DEBLOCK);
+        }
+        if (opt.tools & 8192) {
+            if ((opt.tools & 3) != 1) { run(CDEF, pw / 64, ph / 64); stamp(CDEF); }
+            run(CC_STATS, pw / 64, ph / 64); stamp(CC_STATS);
+            run(CC_FIT, 16); stamp(CC_FIT);
+            run(CC_APPLY, pw / 64, ph / 64); stamp(CC_APPLY);
         }
         runLinear(MODES, cells, 0, opt.profile);
         stamp(MODES);
         runLinear(COEFS, uint64_t(cells) * 3);
         stamp(COEFS);
         run(COMPACT, pw / 64, ph / 64); stamp(COMPACT);
-        if ((opt.tools & 3) != 1) { run(CDEF, pw / 64, ph / 64, 0, opt.profile); stamp(CDEF); }
+        if (!(opt.tools & 8192) && (opt.tools & 3) != 1) { run(CDEF, pw / 64, ph / 64, 0, opt.profile); stamp(CDEF); }
         run(RANGE, tiles);
         stamp(RANGE);
         if (opt.tools & 16) {
@@ -650,7 +659,9 @@ const uint8_t* Encoder::finish(uint32_t frame, size_t& bytes) {
 #ifdef _WIN32
     if (decodeTimer) {
         LARGE_INTEGER delay;
-        delay.QuadPart = -5000; // relative 500 us
+        // The queue normally has a second submission to cover this wait.
+        // Reduce kernel wakeups while the serial tile pass is still busy.
+        delay.QuadPart = -10000; // relative 1 ms
         for (int i = 0; i < 200 && vkGetFenceStatus(device, s.fence) == VK_NOT_READY; ++i) {
             if (!SetWaitableTimer(decodeTimer, &delay, 0, nullptr, nullptr, FALSE) ||
                 WaitForSingleObject(decodeTimer, 100) != WAIT_OBJECT_0) break;

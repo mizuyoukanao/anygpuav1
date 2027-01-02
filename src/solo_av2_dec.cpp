@@ -25,19 +25,21 @@ struct Bits {
 };
 
 struct Sequence {
-    unsigned w = 0, h = 0, golden = 0, cdef = 0;
+    unsigned w = 0, h = 0, golden = 0, cdef = 0, cfl = 0, ccso = 0;
     void parse(Bits b) {
         // Fixed fields correspond to sequenceHeader() in solo_av2_header.glsl.
         b.expect(27, 0b100000011111010100000000001);
         unsigned wb = b.get(4) + 1, hb = b.get(4) + 1;
         w = b.get(wb) + 1; h = b.get(hb) + 1;
         if (w < 16 || h < 16 || w > 8192 || h > 8192 || ((w | h) & 1)) fail("unsupported geometry");
-        b.expect(24, 0); b.expect(6, 29);
+        b.expect(13, 0); cfl = b.get(); b.expect(10, 0); b.expect(6, 29);
         golden = b.get(); b.expect(1, 1); b.expect(4, golden);
         b.expect(3, 0); b.expect(2, 2); // MAX_DRL - 1
         b.expect(26, 0); b.expect(1, 1); b.expect(8, 0);
         for (int i = 0; i < 3; i++) b.expect(6, 46);
-        b.expect(1, 0); cdef = b.get(); b.expect(11, 65); b.align();
+        b.expect(1, 0); cdef = b.get(); b.expect(2, 0); ccso = b.get();
+        if (ccso) b.expect(1, 1);
+        b.expect(8, 65); b.align();
         if (b.pos / 8 != b.size) fail("extended sequence");
     }
 };
@@ -114,7 +116,7 @@ struct SoloAV2Decoder {
         unsigned q = b.get(8);
         if (!q) fail("lossless");
         b.expect(3, 0);
-        unsigned mask = seq.golden * 16 + seq.cdef * 2;
+        unsigned mask = seq.golden * 16 + seq.cdef * 2 + seq.cfl * 256 + seq.ccso * 8192;
         if (b.get()) { b.expect(7, 112); ++mask; }
         else b.expect(1, 0);
         unsigned filters = 0;
@@ -123,7 +125,30 @@ struct SoloAV2Decoder {
             b.expect(4, 0); filters |= b.get(6);
             b.expect(1, 0); filters |= b.get(6) << 6;
         }
-        b.expect(inter ? 5 : 3, 2);
+        unsigned lut[2]{};
+        if (seq.ccso && b.get()) {
+            b.expect(1, 0);
+            for (unsigned uv = 0; uv < 2; ++uv) {
+                if (!b.get()) continue;
+                filters |= 1u << (17 + uv);
+                if (inter) b.expect(2, 0);
+                b.expect(6, 35); // BO only, scale 0, log2(bands) = 3
+                for (unsigned k = 0; k < 8; ++k) {
+                    unsigned idx = 0;
+                    while (idx < 7 && b.get()) ++idx;
+                    lut[uv] |= idx << (4 * k);
+                }
+            }
+        }
+        b.expect(1, 0);
+        if (inter) {
+            if (b.get()) {
+                if (!seq.golden || (distance & 15) == 1) fail("compound requires two references");
+                filters |= 1u << 16;
+            }
+            b.expect(1, 0);
+        }
+        b.expect(2, 2);
         if (tiles > 1) b.expect(1, 0);
         b.align();
         at += b.pos / 8;
@@ -139,6 +164,9 @@ struct SoloAV2Decoder {
             vk->open(); frame = done = 0;
         }
         if (size > vk->packetCapacity()) fail("oversized packet");
+        // Header bytes have already been parsed. Stage just the tile payloads
+        // and their size prefixes, with offsets local to that transfer.
+        const size_t payload = at;
         uint32_t* offsets = vk->tileOffsets(frame);
         for (unsigned i = 0; i < tiles; ++i) {
             size_t len = size - at;
@@ -149,10 +177,11 @@ struct SoloAV2Decoder {
                 len = size_t(minusOne) + 1;
             }
             if (!len || len > size - at) fail("invalid tile length");
-            offsets[i*2] = uint32_t(at); at += len; offsets[i*2+1] = uint32_t(at);
+            offsets[i*2] = uint32_t(at - payload); at += len; offsets[i*2+1] = uint32_t(at - payload);
         }
-        std::memcpy(vk->picture(frame), data, size);
-        vk->packetBytes = size;
+        offsets[tiles * 2] = lut[0]; offsets[tiles * 2 + 1] = lut[1];
+        vk->packetBytes = size - payload;
+        std::memcpy(vk->picture(frame), data + payload, vk->packetBytes);
         vk->decodeParams = {frame, unsigned(inter), q, donor, 0, next, distance, filters};
         vk->download = download;
         keys[frame % SLOTS] = !inter;

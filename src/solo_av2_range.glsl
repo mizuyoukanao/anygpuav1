@@ -39,10 +39,10 @@ uint adaptSymbol(uint token){
     uint u=s==0u?0u:s<=4u?kLo[s-1u]:kHi[s-5u],v=s==n?0u:s<4u?kLo[s]:kHi[s-4u];
     if(count<32u)kCount++;
     uvec4 below=uvec4(lessThan(uvec4(0u,1u,2u,3u),uvec4(s)));
-    kLo=kLo+((32768u*below-kLo*below)>>rate)-((kLo-kLo*below)>>rate);
+    kLo=mix(kLo-(kLo>>rate),kLo+((32768u-kLo)>>rate),notEqual(below,uvec4(0u)));
     if(n>4u){
         below=uvec4(lessThan(uvec4(4u,5u,6u,7u),uvec4(s)));
-        kHi=kHi+((32768u*below-kHi*below)>>rate)-((kHi-kHi*below)>>rate);
+        kHi=mix(kHi-(kHi>>rate),kHi+((32768u-kHi)>>rate),notEqual(below,uvec4(0u)));
     }
     if(n==1u)return s!=0u?(((u>>7)<<7)+64u)<<15:(1u<<30)|(((v>>7)<<7)+64u);
     uint m=MIN_PROB[n];

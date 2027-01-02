@@ -38,6 +38,13 @@ int dequantize(int level,int dq,uint lg){
     int v=min(((abs(level)*dq)+4)>>(lg==5u?4:3),level<0?32768:32767);
     return level<0?-v:v;
 }
+// Identity still has two normative scale/round steps and a signed row clip.
+int inverseIdentity(int level,int dq,uint lg){
+    ivec2 s=DCT_SHIFT[lg-2u];
+    int scale=IDTX_SCALE[lg-2u],v=dequantize(level,dq,lg);
+    v=clamp((v*scale+(1<<(s.x-1)))>>s.x,-32768,32767);
+    return (v*scale+(1<<(s.y-1)))>>s.y;
+}
 // Rounding offset: smaller towards high frequencies.
 int roundingZone(int x,int y,bool intra){
     int d=min(x+y,12);

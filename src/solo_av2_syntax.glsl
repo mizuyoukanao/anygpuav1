@@ -55,6 +55,10 @@ uint directionIndex(bool horizontal,uint leftMode,uint aboveMode,bool large){
     if(ln && an && aboveMode==self)return 6u;
     return large?14u:6u;
 }
+uint cflContext(uvec2 c,uvec4 tile){
+    return uint(c.x>tile.x && blkUV(blockAt(c-uvec2(1,0)))==M_CFL)
+          +uint(c.y>tile.y && blkUV(blockAt(c-uvec2(0,1)))==M_CFL);
+}
 void putIntraModes(uvec2 c,uint b,uvec4 tile){
     uint n=1u<<blkSize(b),mode=blkY(b),uv=blkUV(b);
     uint left=c.x>tile.x?blkY(blockAt(uvec2(c.x-1u,c.y+n-1u))):0u;
@@ -70,6 +74,18 @@ void putIntraModes(uvec2 c,uint b,uvec4 tile){
         putSymbol(C_INTRA_Y_IDX0+8u*ctx,7u,min(idx,7u));
         if(idx>=7u)putSymbol(C_INTRA_Y_IDX1+8u*ctx,5u,idx-7u);
     }
+    if(USE_CFL){
+        putBool(C_CFL+2u*cflContext(c,tile),uint(uv==M_CFL));
+        if(uv==M_CFL){
+            int au=cflSlope(b,1u),av=cflSlope(b,2u);
+            uint su=au<0?1u:au>0?2u:0u,sv=av<0?1u:av>0?2u:0u;
+            putBool(C_CFL_TYPE,0u);
+            putSymbol(C_CFL_SIGN,7u,3u*su+sv-1u);
+            if(su!=0u)putSymbol(C_CFL_ALPHA+8u*(3u*(su-1u)+sv),7u,uint(abs(au)-1));
+            if(sv!=0u)putSymbol(C_CFL_ALPHA+8u*(3u*(sv-1u)+su),7u,uint(abs(av)-1));
+            return;
+        }
+    }
     uint u=dir?(uv>=M_V?0u:uv+1u):uv;
     putSymbol(C_INTRA_UV_MODE+(dir?8u:0u),7u,u);
 }
@@ -81,7 +97,7 @@ void putUniform(uint v,uint limit){
     if(v<m)putBits(l-1u,v);
     else{putBits(l-1u,(v+m)>>1);putBits(1u,(v+m)&1u);}
 }
-void putMotionDifference(ivec2 d){                 // quarter pel, (x,y)
+void putMotionMagnitude(ivec2 d){                 // quarter pel, (x,y)
     uvec2 m=uvec2(abs(d));
     uint shell=m.x+m.y,k=shell<2u?0u:log2u(shell);
     uint offset=shell-(k==0u?0u:1u<<k);
@@ -103,6 +119,8 @@ void putMotionDifference(ivec2 d){                 // quarter pel, (x,y)
         }
     }
     if(2u*pair!=shell)putBool(C_COL_INDEX+2u*min(k,3u),m.y==pair?1u:0u);
+}
+void putMotionSigns(ivec2 d){
     if(d.y!=0)putBits(1u,d.y<0?1u:0u);
     if(d.x!=0)putBits(1u,d.x<0?1u:0u);
 }
@@ -114,32 +132,72 @@ uvec2 neighbours(uvec2 c,uint n,uvec4 tile){
     uint y=l && t?blockAt(uvec2(c.x+n-1u,c.y-1u)):l?blockAt(c-uvec2(1,0)):t?blockAt(c-uvec2(0,1)):0u;
     return uvec2(x,y);
 }
-int refVote(uint b){return (b&BLK_INTER)==0u?0:(b&BLK_GOLD)!=0u?-1:1;}
+// Both references are past pictures. With a pair present each reference
+// receives one vote, so it has no effect on single-reference selection.
+const uint PAIR_GLOBAL=8u;
+uint compoundContext(uvec2 nb,bool first){
+    uint k=uint((nb.x&BLK_COMP)!=0u)+uint((nb.y&BLK_COMP)!=0u);
+    // refdir for INTRA is -1 (truthy in the mixed-pair branch).
+    return first?1u:k*2u+uint(k==1u && ((nb.x&nb.y)&BLK_INTER)==0u);
+}
+int refVote(uint b){return (b&(BLK_INTER|BLK_COMP))!=BLK_INTER?0:(b&BLK_GOLD)!=0u?-1:1;}
 uint matchMode(uvec2 c,uint ref){
-    if((blockAt(c)&(BLK_INTER|BLK_GOLD))!=ref)return 0u;
+    uint b=blockAt(c)&REF_MASK;
+    if(b!=ref && (b&BLK_COMP)==0u)return 0u;
+    uint mode;
 #ifdef AV2_DECODER
-    if(CACHE_TILE)return ((tileMeta[cachedIndex(c)].x>>13)&3u)==P_NEW?3u:1u;
+    if(CACHE_TILE)mode=(tileMeta[cachedIndex(c)].x>>14)&3u;
+    else
 #endif
-    return (a[PRED+cellIndex(blockOrigin(c))]&3u)==P_NEW?3u:1u;
+    mode=a[PRED+cellIndex(blockOrigin(c))]&3u;
+    if((b&BLK_COMP)==0u)return mode==P_NEW?3u:1u;
+    uint mask=(ref&BLK_COMP)!=0u?3u:(ref&BLK_GOLD)!=0u?2u:1u;
+    return (mode&mask)!=0u?3u:1u;
+}
+void putCcso(uvec2 c,uvec4 tile){
+    if(!USE_CCSO || ((c.x|c.y)&7u)!=0u)return;
+    uint sb=(c.y>>3)*SBW+(c.x>>3),mask=a[C_CCSO_MASK];
+    for(uint k=0u;k<2u;k++)if((mask&(1u<<k))!=0u){
+        uint ctx=c.x==tile.x?0u:(a[CCSO_MAP+sb-1u]>>k)&1u;
+        putBool(C_CCSO+4u*(k+1u)+2u*ctx,(a[CCSO_MAP+sb]>>k)&1u);
+    }
 }
 void putInterModes(uvec2 c,uint b,uvec4 tile){
-    uint n=1u<<blkSize(b),ref=b&(BLK_INTER|BLK_GOLD);
+    uint n=1u<<blkSize(b),ref=b&REF_MASK;
     uvec2 nb=neighbours(c,n,tile);
     uint intra=uint((nb.x&BLK_INTER)==0u)+uint((nb.y&BLK_INTER)==0u);
     if(c==tile.xy)intra=0u;
     putBool(C_INTRA+2u*(intra==2u?3u:intra),uint(ref!=0u));
-    if(ref==0u){putIntraModes(c,b,tile);return;}
+    if(ref==0u){putCcso(c,tile);putIntraModes(c,b,tile);return;}
     uint skip=uint((nb.x&BLK_SKIP)!=0u)+uint((nb.y&BLK_SKIP)!=0u);
     putBool(C_SKIP_TXFM+2u*skip,uint((b&BLK_SKIP)!=0u));
+    putCcso(c,tile);
     if(twoRefs()){
-        uint vote=uint(clamp(1+refVote(nb.x)+refVote(nb.y),0,2));
-        putBool(C_SINGLE_REF+2u*vote,uint((b&BLK_GOLD)==0u));
+        if(COMPOUND)putBool(C_COMP+2u*compoundContext(nb,c==tile.xy),uint((b&BLK_COMP)!=0u));
+        if((b&BLK_COMP)==0u){
+            uint vote=uint(clamp(1+refVote(nb.x)+refVote(nb.y),0,2));
+            putBool(C_SINGLE_REF+2u*vote,uint((b&BLK_GOLD)==0u));
+        }
     }
     uint top=0u,left=0u;
     if(c.y>tile.y)top=matchMode(c-uvec2(0,1),ref)|matchMode(uvec2(c.x+n-1u,c.y-1u),ref);
     if(c.x>tile.x)left=matchMode(c-uvec2(1,0),ref)|matchMode(uvec2(c.x-1u,c.y+n-1u),ref);
     uint ctx=(top&1u)+(left&1u)+((top|left)&2u);
     uint pr=a[PRED+cellIndex(c)],mode=pr&3u,drl=(pr>>2)&7u;
+    if(COMPOUND && (b&BLK_COMP)!=0u){
+        // Exactly two references, no same-ref pairs, no joint MVD.
+        putBool(C_COMP_MODE_JOINT+2u,0u);
+        putSymbol(C_COMP_MODE+8u*ctx,4u,pr==PAIR_GLOBAL?3u:mode==3u?4u:mode>>1);
+        if(pr==PAIR_GLOBAL)return;
+        putBool(C_DRL_IDX+2u*ctx,0u);
+        if(mode!=3u)putBool(C_DRL_IDX+2u*ctx,0u);
+        ivec2 d0=unpackMv(a[DIFF+cellIndex(c)]),d1=unpackMv(a[DIFF2+cellIndex(c)]);
+        if(mode==3u)putMotionMagnitude(d0);
+        if(mode!=0u)putMotionMagnitude(d1);
+        if(mode==3u)putMotionSigns(d0);
+        if(mode!=0u)putMotionSigns(d1);
+        return;
+    }
     putSymbol(C_INTER_MODE+4u*ctx,2u,mode);
     if(mode==P_GLOBAL)return;
     for(uint k=0u;k<MAX_DRL;k++){
@@ -148,7 +206,8 @@ void putInterModes(uvec2 c,uint b,uvec4 tile){
     }
     if(mode==P_NEW){
         int d=int(a[DIFF+cellIndex(c)]);
-        putMotionDifference(ivec2(bitfieldExtract(d,0,16),d>>16));
+        ivec2 diff=unpackMv(uint(d));
+        putMotionMagnitude(diff);putMotionSigns(diff);
     }
 }
 void codeModes(){
@@ -163,7 +222,7 @@ void codeModes(){
         if(blockOrigin(c)==c){
             uvec4 tile=tileAt(c);
             putPartition(c,blkSize(b),tile);
-            if(isInter())putInterModes(c,b,tile);else putIntraModes(c,b,tile);
+            if(isInter())putInterModes(c,b,tile);else{putCcso(c,tile);putIntraModes(c,b,tile);}
         }
     }
     a[COUNTS+cid*4u]=tokenCount;
@@ -235,7 +294,7 @@ void codeCoefficients(){
     if(inter && pl==0u){
         uint xy=(uint(eob)>>(min(tx,3u)+2u))+(uint(eob)&uint(n-1));
         uint tctx=xy<2u?1u:xy>uint(2*n-4)?2u:0u;
-        putBool(C_TXTP_INTER_DCT_IDTX+2u*(tctx*4u+tx),1u);
+        putBool(C_TXTP_INTER_DCT_IDTX+2u*(tctx*4u+tx),uint((word&EOB_IDTX)==0u));
     }
     ivec2 o=ivec2(c*(pl==0u?8u:4u));
     // Tokens from the last coefficient to DC along anti-diagonals.

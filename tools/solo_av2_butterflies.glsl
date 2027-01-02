@@ -361,5 +361,7 @@ void dctForward32() {
     dctLine[30] = 9 * ved0 + (-26) * ved1 + 43 * ved2 + (-57) * ved3 + 70 * ved4 + (-80) * ved5 + 87 * ved6 + (-90) * ved7;
     dctLine[31] = 4 * vd0 + (-13) * vd1 + 22 * vd2 + (-30) * vd3 + 39 * vd4 + (-47) * vd5 + 54 * vd6 + (-61) * vd7 + 67 * vd8 + (-73) * vd9 + 78 * vd10 + (-82) * vd11 + 85 * vd12 + (-88) * vd13 + 90 * vd14 + (-90) * vd15;
 }
+const int IDTX_SCALE[4] = int[](
+    128, 181, 256, 362);
 // Row and column shifts of the inverse transforms, indexed by log2(N) - 2.
 const ivec2 DCT_SHIFT[4] = ivec2[](ivec2(7, 10), ivec2(7, 11), ivec2(6, 13), ivec2(6, 13));

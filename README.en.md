@@ -11,11 +11,11 @@ Any GPU capable of Vulkan Compute—including older generations without hardware
 
 ---
 
-## What's new in v0.16.0
+## What's new in v0.17.0
 
-- AV1 v2 presets accept any even height from 8 through 1088, including `1600×900`, in the CLI, C ABI, FFmpeg, OBS and AviUtl2. Legacy v1 requires a multiple of 8. Mixed-resolution `--batch` jobs no longer inherit motion vectors from earlier clips.
-- `SOLO_FLAGS_QUALITY` stays at `8356593575`. Optional Phase 11 flags enable thorough 16×16 ME (bit 6), compound prediction (23), perceptual AQ (26), a smaller filter-switch margin (37), stronger deblocking (39) and COOP4 (45). `tools/solo_common.py` now tags raw YUV references as limited-range BT.709 for quality measurements.
-- [OBS Studio 33](docs/solo-av2-integrations.md) records AV2 with AAC directly to MKV. Selecting MP4 automatically remuxes the recording with faststart on stop. Use `record_av2.lua` to assign start, stop and toggle hotkeys.
+- **[AV1 Phase 13](docs/solo.md)** is opt-in via FFmpeg `-preset phase13` or CLI `SOLO_FLAGS=105561472860071`. Against the unchanged `quality` default (Phase 11), mean 1080p BD-rate (VMAF / PSNR-Y / SSIM) was −0.76% / −1.07% / −1.01% on seven development clips and −2.88% / −6.79% / −6.22% on two blind clips.
+- With two frames in flight, 8-bit 4:2:0 ran 2.7–5.3% faster on the RTX 5070 Ti. All five extended formats (10-bit 4:2:0 and 8/10-bit 4:2:2 and 4:4:4) gained 3.2–6.6% on RTX and 11.4–14.0% on the Radeon iGPU. The number of points where 10-bit 4:2:0 matched or exceeded 8-bit PSNR-Y rose from 2/12 to 10/12.
+- **[AV2-5 and AV2-6](docs/solo-av2.md)** extend the Vulkan 1.1 Compute encoder and GPU decoder. AV2-5 adds explicit CfL (+256), inter luma IDTX (+512) and chroma RDOQ (+1024). AV2-6's opt-in `--tools 30911` adds GOLDEN motion search (+2048), LAST+GOLDEN compound prediction (+4096), AV2-native chroma CCSO (+8192) and SSE reference selection (+16384) to the default `191`. The three AV2-5 bits are separate.
 
 ## Key Features
 
@@ -225,20 +225,14 @@ Prebuilt Windows binaries (AV1 CLI, AV2 CLI, and OBS/FFmpeg/AviUtl2 plugins) and
 
 ---
 
-## Solo GPU AV2 (Experimental — Phase AV2-4)
+## Solo GPU AV2 (experimental, Phase AV2-6)
 
-This repository also includes a standalone pure Vulkan 1.1 Compute **AV2 v1.0 (`.obu`)** encoder and decoder (`src/solo_av2*`, `tools/solo_av2*`). See [docs/solo-av2.md](docs/solo-av2.md) and [docs/solo-av2-integrations.md](docs/solo-av2-integrations.md) for full details.
+The [Vulkan 1.1 Compute encoder and decoder](docs/solo-av2.md) support 8-bit 4:2:0 I and P frames. The default remains `--tools 191`. Use matching shaders and tables for GPU decoding of the new syntax.
 
-- **Conformance**: All 81 conditions × 648 encodes across 14 geometries (`16×16`–`1920×1088` + 4K `3840×2160`), Q 1–255, tool combinations, and tile grids—plus **all 81 GPU decode conditions × 1,636 frames on both RTX and Radeon**—pass **GPU recon == Vulkan Compute GPU decode == VideoLAN `dav2d --strict 1` bit-exact decode**, **RTX == Radeon `.obu` byte identity**, and **cooperative == sequential MSAC / 1-in-flight == 2-in-flight identity**.
-- **Measured 1080p60 / 8 Mbps Quality (Quality Default `--tools 191`, Phase AV2-4)**:
-  - Improves VMAF and SSIM BD-rate across **all 7 benchmark clips vs both AV2-2 and AV2-3** (7-clip average: **−3.87% VMAF vs AV2-2 / −3.28% VMAF vs AV2-3**).
-  - Clip B: **VMAF 94.801 / PSNR-Y 37.528 dB** (−3.09% VMAF / −2.76% PSNR-Y / −5.83% SSIM vs AV2-2), plus consistent gains on `captureA` (−1.66% vs AV2-3), `motion` (−3.81%), `zoom` (−3.54%), `fractal` (−3.46%), `grain` (−9.61%), and newly added blind `fractal2`/`grain2`.
-- **Speed & Real-Time Latency (Phase AV2-4)**:
-  - **RTX 5070 Ti (1080p8M)**: Full quality + 16×8 tiles (`--tools 191 --tiles 16x8`) gains **+11.9–13.9%** in same-day A/B tests (409–494 fps, VMAF 94.39 / 91.51), **0 / 1,198 late** at 60 Hz (p99 5.2–5.8 ms).
-  - **AMD Radeon 2-CU iGPU (720p5M)**: Fast preset (`--tools 197`) reaches **87.6 / 106.9 fps** (**+26–32% faster vs AV2-3**), **0 / 718 late** at 720p30 (`16x8` + `--key-budget-pct 50`), cutting 720p60 late frames from 286 → 115 / 1,198 (use AV1 for strict 0-late 720p60 on 2-CU iGPUs).
-- **Low-CPU Playback & Pure Vulkan Compute GPU AV2 Decoder**:
-  - NASM SIMD `libdav2d` + GPU YUV texture presentation (default, 4 threads) cuts average 1080p60 playback CPU from 14.62% → **3.1–3.6% (~75–79% reduction)**.
-  - Also includes a **pure Vulkan 1.1 Compute AV2 decoder** (`src/solo_av2_dec.comp`, tile-parallel MSAC → IDCT → MC/Intra → Deblock → CDEF on GPU, **151.6 fps** via FFmpeg / **208.9 fps** C-API 2-in-flight async, **4.84%** avg CPU, selectable via `SOLO_AV2_DEC=gpu` with seamless automatic CPU fallback).
+- Mean BD-rate for `30911` versus AV2-5 `191` (VMAF / PSNR-Y / Cb / Cr, 1080p at 4/6/8/12 Mbps) was −1.31% / −3.43% / −16.52% / −10.82% on seven development clips and −2.68% / −8.80% / −20.55% / −19.31% on two blind synthetic clips. VMAF and PSNR-Y regressed on captureA.
+- On the RTX 5070 Ti, `30911` encoded at 433–516 fps (1080p, 8 Mbps, 16×8 tiles) with 0/1,198 late frames at 60 Hz. Vulkan decode reached 542 fps via the C API and 310 fps via FFmpeg including startup and rawvideo output. Display rate was unmeasured.
+- In AV2-5 versus AV2-4 testing, RTX throughput with `191` rose 5.5–5.7% (500.69 fps on captureB). On the Radeon 2-CU iGPU with `197` at 720p60 and 5 Mbps, late frames fell from 99 in AV2-4 to 76 in AV2-5 and 77 in AV2-6, each out of 1,198.
+- In 157/157 conditions, RTX and Radeon produced identical OBUs. Reconstruction and GPU decode matched `dav2d --strict 1` bit for bit on both GPUs.
 - **Build**: Windows `pwsh -NoProfile -File tools/build_solo_av2.ps1`; Linux `bash tools/build_solo_av2.sh --snapshot-only`.
 - **Plugins & Local Playback**: Includes the shared AV2 C-ABI core (`src/solo_av2_api.h` / `src/solo_av2_core.cpp`), **FFmpeg native AV2 encoder (`-c:v anygpu_solo_av2`) + GPU/SIMD AV2 decoder + standalone `ffplay.exe` player (`tools/play_av2.cmd`)**, **AviUtl2 output plugin (`anygpuav2_solo.auo2`)**, and **OBS Studio 33 MKV, MP4 and OBU recording plugin (`anygpuav2_solo.dll` + `record_av2.lua`)**. See [docs/solo-av2-integrations.md](docs/solo-av2-integrations.md).
 

@@ -37,7 +37,7 @@ void readPlane(uvec2 c,uint b,uvec4 tile,uint pl,inout uint word){
     if(inter && pl==0u){
         uint xy=(uint(eob)>>(tx+2u))+(uint(eob)&uint(n-1));
         uint tctx=xy<2u?1u:xy>uint(2*n-4)?2u:0u;
-        requireBit(flag(C_TXTP_INTER_DCT_IDTX+2u*(tctx*4u+tx)),1u);
+        if(flag(C_TXTP_INTER_DCT_IDTX+2u*(tctx*4u+tx))==0u)word|=EOB_IDTX;
     }
     int d=0,low=pl==0u?10:1;
     while((d<n?(d+1)*(d+2)/2:n*n-(2*n-2-d)*(2*n-1-d)/2)<=eob)d++;
@@ -128,11 +128,15 @@ void decodeTile(){
     }
     cursor=src[8192u+ti*2u];limit=src[8193u+ti*2u];
     prefixBase=cursor>>2;
-    uint words=min(PREFIX_WORDS,((limit+3u)>>2)-prefixBase);
-    for(uint i=lane;i<words;i+=GX)prefix[i]=src[IN_PICTURE+prefixBase+i];
+    uint words=min(PREFIX_WORDS,((limit+3u)>>2)-prefixBase+1u);
+    for(uint i=lane;i<words;i+=GX)prefix[i]=bigEndianWord(prefixBase+i);
     barrier();
     if(lane==0u){
-        window=0u;available=0u;range_=32768u;code=take(15u);error_=0u;
+        window=0u;available=0u;
+        uint skip=(cursor&1u)*8u;
+        cursor=(cursor&2u)*8u;
+        take(skip);
+        range_=32768u;code=take(15u);error_=0u;
         uvec4 t=tileBounds(ti%TILE_COLS,ti/TILE_COLS);
         for(uint y=t.y;y<t.w && error_==0u;y+=8u)
         for(uint x=t.x;x<t.z && error_==0u;x+=8u)
@@ -141,18 +145,18 @@ void decodeTile(){
             if(c.x>=CW || c.y>=CH){j++;continue;}
             uint s=readSize(c,t),n=1u<<s,mv;
             if(error_!=0u)break;
-            uint pred,b=readMode(c,s,t,mv,pred),word=0u;
+            uint pred,mv2,b=readMode(c,s,t,mv,mv2,pred),word=0u;
             if(error_!=0u)break;
             if((b&BLK_SKIP)==0u)for(uint pl=0u;pl<3u;pl++)readPlane(c,b,t,pl,word);
             for(uint k=0u;k<n*n;k++){
                 uvec2 pos=c+uvec2(k%n,k/n);
                 rememberBlock(pos,b,mv,word,pred);
                 uint id=cellIndex(pos);
-                a[BLK+id]=b;a[MV+id]=mv;a[EOB+id]=word;
+                a[BLK+id]=b;a[MV+id]=mv;if((b&BLK_COMP)!=0u)a[MV2+id]=mv2;a[EOB+id]=word;
             }
             j+=n*n;
         }
-        uint used=cursor*8u-available-15u;
+        uint used=prefixBase*32u+cursor-available-15u;
         if((used>>3)+1u!=limit)error_|=32u;
         else{
             uint end=src[IN_PICTURE+((limit-1u)>>2)]>>(8u*((limit-1u)&3u));

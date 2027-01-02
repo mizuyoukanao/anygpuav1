@@ -154,6 +154,7 @@ void middleSearch(){
     if(lane<25u)mCost[lane]=0u;
     if(lane==mBest)mVec[0]=packMv(v);
     barrier();
+    if(lane==0u)mBest=0xffffffffu;
     ivec2 centre=unpackMv(mVec[0]);
     for(uint t=lane;t<200u;t+=GX){
         uint c=t/8u,row=t&7u,sum=0u;
@@ -162,13 +163,16 @@ void middleSearch(){
         atomicAdd(mCost[c],sum);
     }
     barrier();
+    // Rank all candidates concurrently, preserving the raster tie break.
+    if(lane<25u){
+        ivec2 o=ivec2(lane%5u,lane/5u)-2;
+        uint cost=mCost[lane]*4u+uint(abs(o.x)+abs(o.y));
+        atomicMin(mBest,(cost<<5)|lane);
+    }
+    barrier();
     if(lane==0u){
-        uint best=0xffffffffu,sad=0u;ivec2 pick=ivec2(0);
-        for(int i=0;i<25;i++){
-            ivec2 o=ivec2(i%5,i/5)-2;
-            uint c=mCost[i]*4u+uint(abs(o.x)+abs(o.y));
-            if(c<best){best=c;sad=mCost[i];pick=centre+o;}
-        }
+        uint iBest=mBest&31u,sad=mCost[iBest];
+        ivec2 pick=centre+ivec2(iBest%5u,iBest/5u)-2;
         uint mean=32u,flat_=0u;
         for(uint i=0u;i<16u;i++)mean+=(mSrc[i]&0xff00ffu)+((mSrc[i]>>8)&0xff00ffu);
         mean=((mean&65535u)+(mean>>16))>>6;
@@ -180,10 +184,9 @@ void middleSearch(){
 }
 
 // Sixteen reference pixels to the right of "at", clamped to the coded picture.
-uvec4 fetchWords(uint pl,ivec2 at){
+uvec4 fetchFrom(uint f,uint pl,ivec2 at){
     ivec2 size=ivec2(CW,CH)*(pl==0u?8:4);
     at.y=clamp(at.y,0,size.y-1);
-    uint f=refFrame();
     uvec4 v;
     if(at.x>=0 && at.x+16<=size.x){
         uint w=pixelWord(f,pl,uint(at.x),uint(at.y)),s=8u*(uint(at.x)&3u);
@@ -195,6 +198,7 @@ uvec4 fetchWords(uint pl,ivec2 at){
     }
     return v;
 }
+uvec4 fetchWords(uint pl,ivec2 at){return fetchFrom(refFrame(),pl,at);}
 // Full resolution, +-3 around the middle vector plus the zero vector. Stores
 // the best vector and cost of the 16x16 block and of its four 8x8 blocks.
 void integerSearch(){

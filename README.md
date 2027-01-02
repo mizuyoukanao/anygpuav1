@@ -11,11 +11,11 @@
 
 ---
 
-## v0.16.0 の変更点
+## v0.17.0 の変更点
 
-- AV1 の v2 プリセットは CLI・C ABI・FFmpeg・OBS・AviUtl2 で高さ 8～1088 の偶数に対応します（例 `1600×900`）。旧 v1 の高さは 8 の倍数です。解像度が混在する `--batch` で前の動画の動きベクトルが残る問題を修正しました。
-- `SOLO_FLAGS_QUALITY = 8356593575` は据え置きです。[Phase 11 の追加実験](docs/solo.md)は個別に有効にできます。画質測定では `tools/solo_common.py` が生 YUV 参照映像に BT.709 limited を明示します。
-- [OBS Studio 33 の AV2 録画](docs/solo-av2-integrations.md)は AAC 音声付き MKV をリアルタイムに保存できます。MP4 を選ぶと停止時に再圧縮なしで自動変換します。`record_av2.lua` で開始・停止・切り替えのホットキーを設定できます。
+- **[AV1 Phase 13](docs/solo.md)** は FFmpeg の `-preset phase13` または CLI の `SOLO_FLAGS=105561472860071` で選択。既定の `quality`（Phase 11）比で、1080p の平均 BD-rate（VMAF / PSNR-Y / SSIM）は開発 7 本で −0.76% / −1.07% / −1.01%、未見 2 本で −2.88% / −6.79% / −6.22%。
+- RTX 5070 Ti の 8-bit 4:2:0 は 2 枚並行で 2.7～5.3% 高速化。拡張 5 形式（10-bit 4:2:0、8/10-bit 4:2:2・4:4:4）は RTX で 3.2～6.6%、Radeon 内蔵 GPU で 11.4～14.0% 高速化。10-bit 4:2:0 の PSNR-Y が 8-bit 以上になった測定点は 2/12 から 10/12 に増加。
+- **[AV2-5・AV2-6](docs/solo-av2.md)** で Vulkan 1.1 Compute の符号器と GPU 復号器を拡張。AV2-5 は明示的 CfL（+256）、インター輝度 IDTX（+512）、色差 RDOQ（+1024）に対応。AV2-6 の `--tools 30911` は既定の `191` に GOLDEN 動き探索（+2048）、LAST と GOLDEN の複合予測（+4096）、AV2 固有の色差 CCSO（+8192）、二乗誤差による参照選択（+16384）を追加。AV2-5 の 3 ビットは含まない。
 
 ## 主な特徴
 
@@ -226,21 +226,14 @@ bash tools/build_obs_solo.sh
 
 ---
 
-## Solo GPU AV2（実験版 — Phase AV2-4）
+## Solo GPU AV2（実験版、Phase AV2-6）
 
-本リポジトリには、**AV2 v1.0（`.obu`）** を専用ハードウェアエンコーダなしで純 Vulkan 1.1 Compute シェーダ単体から生成・復号する独立コーデック（`src/solo_av2*` / `tools/solo_av2*`）も含まれています。詳細は [docs/solo-av2.md](docs/solo-av2.md) および [docs/solo-av2-integrations.md](docs/solo-av2-integrations.md) を参照してください。
+[Vulkan 1.1 Compute 符号器・復号器](docs/solo-av2.md) は 8-bit 4:2:0 の I・P フレームに対応。画質設定の既定値は `--tools 191`。新しい構文の GPU 復号には同じ版のシェーダーと表を使用してください。
 
-- **適合性検証**: 14 解像度（`16×16`〜`1920×1088` ＋ 4K `3840×2160`）・Q 1〜255・ツール組合せ・タイル構成の全 81 条件 × 計 648 回符号化および **GPU 復号全 81 条件 × 各 1,636 枚**で、**GPU 再構成 = 純 Vulkan Compute GPU 復号 = VideoLAN `dav2d --strict 1` 厳密復号**、**RTX / Radeon 間の `.obu` バイト一致**、および**協調 MSAC = 逐次 MSAC / 1 枚 = 2 枚投入の一致**を確認済み。
-- **1080p60・8 Mbps 実測（画質優先 `--tools 191`、Phase AV2-4）**:
-  - 既知・未見 7 素材すべてで対 AV2-2 / 対 AV2-3 の VMAF・SSIM BD-rate が改善（7 素材平均 対 AV2-2 **−3.87% VMAF** / 対 AV2-3 **−3.28% VMAF**）。
-  - 実写 B: **VMAF 94.801 / PSNR-Y 37.528 dB**（対 AV2-2: −3.09% VMAF / −2.76% PSNR-Y / −5.83% SSIM、対 AV1 Phase 11 からさらに大幅向上）
-  - 実写 A・合成・未見素材: `captureA`（対 AV2-3 −1.66% VMAF）、`motion`（−3.81%）、`zoom`（−3.54%）、`fractal`（−3.46%）、`grain`（−9.61%）に加え、新規未見 `fractal2` / `grain2` でも VMAF/PSNR-Y が向上。
-- **速度 & リアルタイム性（Phase AV2-4）**:
-  - **RTX 5070 Ti（1080p8M）**: 画質維持＋16×8 タイル（`--tools 191 --tiles 16x8`）で同日交互比較 **+11.9〜+13.9% 高速化**（409–494 fps / VMAF 94.39・91.51）、60 Hz パイプ **0 / 1,198 late**（p99 5.2–5.8 ms）。高速設定（`--tools 199`）は 732 / 937 fps 級。
-  - **AMD Radeon 2-CU 内蔵 GPU（720p5M）**: 高速設定（`--tools 197`）で **87.6 / 106.9 fps**（AV2-3 比 **+26〜+32% 高速化**）、720p30（`16x8`＋`--key-budget-pct 50`）で **0 / 718 late**、720p60 超過も 286 → 115 / 1,198 件へ半減以下（厳密 0-late の内蔵 GPU 60 fps 配信には AV1 版を推奨）。
-- **低 CPU 再生 & 純 Vulkan Compute GPU AV2 デコーダ**:
-  - 1080p60・8 Mbps 実ウィンドウ再生で、NASM SIMD 有効化 `libdav2d`＋GPU YUV 表示（既定・4 スレッド）により平均 CPU 使用率を旧版 14.62% → **3.1〜3.6%（約 75〜79% 削減）** へ低減。
-  - さらにエントロピー復号（MSAC）〜IDCT〜動き補償/イントラ〜デブロック〜CDEF を GPU 上で完結させる **純 Vulkan 1.1 Compute AV2 デコーダ**（`src/solo_av2_dec.comp`、FFmpeg 経由 **151.6 fps** / C-API 非同期 2 枚投入 **208.9 fps**・再生平均 CPU **4.84%**、`SOLO_AV2_DEC=gpu` で切替可・未対応フレームは自動 CPU フォールバック）も同梱しています。
+- `30911` の AV2-5 `191` 比での平均 BD-rate（VMAF / PSNR-Y / Cb / Cr）は、1080p・4/6/8/12 Mbps の開発 7 本で −1.31% / −3.43% / −16.52% / −10.82%、未見の合成映像 2 本で −2.68% / −8.80% / −20.55% / −19.31%。captureA では VMAF と PSNR-Y が悪化しました。
+- RTX 5070 Ti の `30911`（1080p・8 Mbps、16×8 タイル）は 433～516 fps、60 Hz の期限超過は 0/1,198 枚。Vulkan 復号は C API で 542 fps、起動と rawvideo 出力を含む FFmpeg で 310 fps（表示速度は未測定）。
+- AV2-4 と AV2-5 の比較で RTX の `191` は 5.5～5.7% 高速化（captureB は 500.69 fps）。Radeon 2 CU 内蔵 GPU の `197`（720p60・5 Mbps）では期限超過が AV2-4 の 99 枚から AV2-5 で 76 枚、AV2-6 で 77 枚に減少（各 1,198 枚）。
+- RTX と Radeon の 157/157 条件で OBU が一致し、各 GPU の再構成画・GPU 復号画・`dav2d --strict 1` の復号画がビット単位で一致しました。
 - **ビルド**: Windows は `pwsh -NoProfile -File tools/build_solo_av2.ps1`、Linux は `bash tools/build_solo_av2.sh --snapshot-only`。
 - **プラグイン統合 & ローカル再生**: AV2 共有 C-ABI コア（`src/solo_av2_api.h` / `src/solo_av2_core.cpp`）、**FFmpeg ネイティブ AV2 エンコーダ（`-c:v anygpu_solo_av2`）＋GPU/SIMD デコーダ＋`ffplay.exe` ローカル再生ランチャー（`tools/play_av2.cmd`）**、**AviUtl2 出力プラグイン（`anygpuav2_solo.auo2`）**、**OBS Studio 33 専用 MKV・MP4・OBU 録画プラグイン（`anygpuav2_solo.dll` + `record_av2.lua`）** を同梱しています。手順は [docs/solo-av2-integrations.md](docs/solo-av2-integrations.md) を参照してください。
 

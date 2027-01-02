@@ -482,7 +482,7 @@ def read_unit(stream):
             return total
 
 
-def pipe(extended=False, *, configurations=None):
+def pipe(extended=False, *, configurations=None, frame_count=None):
     """Raw frames sent at a fixed rate through OS pipes; latency from the scheduled send to the complete unit.
 
     Test 720p at both 60 Hz and 30 Hz on the integrated GPU."""
@@ -499,7 +499,7 @@ def pipe(extended=False, *, configurations=None):
         cases = configurations
     for dev, h, kbps, hz, mask, grid, pct in cases:
         extra = ["--tiles", grid, "--key-budget-pct", str(pct)] if grid else []
-        frames = 600 if hz == 60 else 360
+        frames = frame_count or (600 if hz == 60 else 360)
         for clip in CLIPS:
             yuv, w = hd_clip(work, clip, h), h * 16 // 9
             size, times = w * h * 3 // 2, []
@@ -558,7 +558,7 @@ def standalone():
         (tree / folder).mkdir(parents=True)
         for f in (ROOT / folder).glob(names):
             shutil.copy2(f, tree / folder / f.name)
-    text = run([sys.executable, tree / "tools/solo_av2_tables.py"]).stdout
+    text = run([sys.executable, tree / "tools/solo_av2_tables.py", "--snapshot-only"]).stdout
     expect("from snapshots" in text and "spirv-val passed" in text, "rebuilt from snapshots, spirv-val passed")
     out = {}
     for name in ("solo_av2.spv", "solo_av2_dec.spv", "av2_tables.bin"):

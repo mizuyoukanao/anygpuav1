@@ -9,6 +9,7 @@ alone are used. Both routes write byte-identical files into build/:
     av2_tables.bin          default CDFs and deblock thresholds
     solo_av2_tables.glsl    CDF layout and small constant tables
     solo_av2.spv            the encoder shader (skipped with --no-shader)
+    solo_av2_dec.spv        the decoder shader (skipped with --no-shader)
 
 The table values are derived from dav2d (BSD-2-Clause); see
 docs/solo-av2-notices.md.
@@ -68,6 +69,14 @@ CDFS = [
     ("br_uv_tok_hf", "coef", (slice(None),), 3),
     ("eob_base_uv_tok_lf", "coef", (slice(None),), 4),
     ("base_uv_tok_lf", "coef", (slice(None),), 5),
+    ("cfl", "m", (slice(None),), 1),
+    ("cfl_type", "m", (), 1),
+    ("cfl_sign", "m", (), 7),
+    ("cfl_alpha", "m", (slice(None),), 7),
+    ("comp", "m", (slice(None),), 1),
+    ("comp_mode_joint", "m", (slice(None),), 1),
+    ("comp_mode", "m", (slice(None),), 4),
+    ("ccso", "m", (slice(None), slice(None)), 1),
 ]
 
 
@@ -202,10 +211,14 @@ def extract(deps):
     data["subpel"] = initializer(src / "tables.c", r"dav2d_mc_subpel_filters\[6\]\[15\]\[8\][^=]*=\s*", filters)
     data["smooth"] = [(row + [0] * 64)[:64] for row in
                       initializer(src / "tables.c", r"dav2d_sm_weights\[3[^=]*=\s*")]
+    data["ccso_offset"] = initializer(src / "tables.c", r"dav2d_ccso_offset\[4\]\[8\]\s*=\s*")[0]
+    data["div_mult"] = initializer(src / "refmvs.c", r"div_mult\[32\]\s*=\s*")[:17]
     data["side"] = initializer(src / "tables.c", r"dav2d_deblock_side_thresholds\[296\]\s*=\s*")
     data["dq"] = initializer(src / "quantizer.c", r"dq_lookup_tbl\[\]\s*=\s*")
     data["kernel"] = {str(n): initializer(src / "itx_1d.c", rf"\bdct{n}_kernel\[[^=]*=\s*") for n in (8, 16, 32)}
     text = (src / "itx_1d.c").read_text(encoding="utf-8")
+    data["identity"] = [int(re.search(rf"inv_identity{n}_1d_c\([^{{]*\{{[^}}]*?\*=\s*(\d+);", text)[1])
+                        for n in (4, 8, 16, 32)]
     m = re.search(r"b0 = c\[1 \* stride\] \* (\d+) \+ c\[3 \* stride\] \* (\d+)", text)
     data["kernel"]["4"] = [int(m[1]), int(m[2]), int(m[2]), -int(m[1])]
     m = re.search(r"\{(\s*\[ TX_4X4\].*?)\};", (src / "tables.c").read_text(encoding="utf-8")
@@ -295,6 +308,8 @@ def table_glsl(data):
     out.append(glsl_array("SUBPEL", taps, "uint", 8))
     out.append(glsl_array("SMOOTH", data["smooth"][0][:4] + data["smooth"][1][:16] + data["smooth"][2][:32]))
     out.append(glsl_array("DQ", data["dq"]))
+    out.append(glsl_array("CCSO_OFFSET", data["ccso_offset"]))
+    out.append(glsl_array("DIV_MULT", data["div_mult"]))
     out.append(glsl_array("CDEF_DIR", [v for row in data["cdef"] for v in row], "int", 4))
     return "".join(out)
 
@@ -343,6 +358,7 @@ def butterflies(data):
             body += [f"dctLine[{i}] = {expr};" for i, expr in enumerate(result)]
             out.append(f"void dct{kind}{n}() {{\n    " + "\n    ".join(body) + "\n}\n")
     shifts = data["shift"]
+    out.append(glsl_array("IDTX_SCALE", data["identity"]))
     out.append("// Row and column shifts of the inverse transforms, indexed by log2(N) - 2.\n")
     out.append("const ivec2 DCT_SHIFT[4] = ivec2[](" +
                ", ".join(f"ivec2({shifts[str(n)][0]}, {shifts[str(n)][1]})" for n in (4, 8, 16, 32)) + ");\n")

@@ -1,6 +1,7 @@
 // Closed-loop intra coding on wavefronts of 16x16 units. A unit is coded as
 // one 16x16 block or four 8x8 blocks, whichever costs less.
 const uint M_DC=0u,M_SMOOTH=1u,M_SMOOTH_V=2u,M_SMOOTH_H=3u,M_PAETH=4u,M_V=5u,M_H=6u,INTRA_MODES=7u;
+const uint M_CFL=7u;
 const uint IN_=STAGE==S_INTRA?1u:0u;
 // Planes are packed as Y 16x16, U 8x8, V 8x8.
 shared int iSrc[IN_*384u+1u],iRec[IN_*768u+1u],iLev[IN_*768u+1u],iWork[IN_*384u+1u],iPred[IN_*384u+1u];
@@ -52,6 +53,77 @@ int neighbour(uint pl,ivec2 unit,int x,int y){
     }
     return pixel(F_REC,pl,uint(x),uint(y));
 }
+// AV2 uniform 4:2:0 downsampling. The DC reference is taken from the
+// adjacent two luma rows/columns. At an SB boundary only row -1 is saved.
+shared int cflDc,cflXX,cflXY[2],cflGain;
+uint cflPack(int u,int v){return ((uint(u)&31u)<<18)|((uint(v)&31u)<<23);}
+int cflSlope(uint b,uint pl){return bitfieldExtract(int(b),pl==1u?18:23,5);}
+int cflEdge(uvec2 cell,uvec2 at,int n,bool top,bool left){
+    if(!top && !left)return 1024;
+    ivec2 unit=ivec2(cell*8u),o=ivec2(at);
+    int sum=0;
+    for(int k=0;k<n;k++){
+        if(top)sum+=iTop[k]+((o.y&63)==0?iTop[k]:neighbour(0u,unit,o.x+k,o.y-2));
+        if(left)sum+=iLeft[k]+neighbour(0u,unit,o.x-2,o.y+k);
+    }
+    int count=(top && left)?n:n/2;
+    return (2*sum+count/2)/count;
+}
+int cflAC(uvec2 off){
+    uint i=off.y*16u+off.x;
+    return 2*(iRec[i]+iRec[i+1u]+iRec[i+16u]+iRec[i+17u])-cflDc;
+}
+int cflPixel(int dc,int ac,int alpha){
+    int v=ac*alpha;
+    return clamp(dc+sign(v)*((abs(v)+32)>>6),0,255);
+}
+// Fit the two signed Q3 slopes against reconstructed Y, then compare
+// the clipped predictions with the winner of the ordinary UV search.
+void chooseCfl(uint lane,uvec2 cell,uvec2 b,int n,bool top,bool left,int dq){
+    if(lane==0u){
+        cflDc=cflEdge(cell,cell*8u+b,n,top,left);
+        cflXX=0;cflXY[0]=0;cflXY[1]=0;cflGain=0;
+    }
+    barrier();
+    uint m=uint(n/2),count=m*m;
+    uvec2 off=(b>>1)+uvec2(lane%m,lane/m);
+    uint pos=256u+off.y*8u+off.x;
+    int ac=0;
+    if(lane<count){
+        ac=cflAC(off*2u);
+        atomicAdd(cflXX,ac*ac);
+        for(uint j=0u;j<2u;j++)atomicAdd(cflXY[j],ac*(iSrc[pos+64u*j]-iDc[j+1u]));
+    }
+    barrier();
+    if(lane<2u){
+        // With 64 fully saturated samples the rounded numerator can exceed INT_MAX.
+        int num=cflXY[lane];
+        uint den=uint(max(cflXX,1));
+        cflXY[lane]=sign(num)*int(min(8u,(uint(abs(num))*64u+den/2u)/den));
+    }
+    barrier();
+    int uv[2];
+    if(lane<count){
+        int gain=0;
+        for(uint j=0u;j<2u;j++){
+            uint i=pos+64u*j;
+            uv[j]=cflPixel(iDc[j+1u],ac,cflXY[j]);
+            int d=iSrc[i]-uv[j];
+            gain+=iWork[i]*iWork[i]-d*d;
+        }
+        atomicAdd(cflGain,gain);
+    }
+    barrier();
+    if((cflXY[0]!=0 || cflXY[1]!=0) && cflGain>int(mulShift8(lambdaSSE(dq,16u),12u))){
+        if(lane==0u){iMode[1]=M_CFL|(cflPack(cflXY[0],cflXY[1])>>8);iBits+=80u;}
+        if(lane<count)for(uint j=0u;j<2u;j++){
+            uint i=pos+64u*j;
+            iPred[i]=uv[j];iWork[i]=iSrc[i]-uv[j];
+        }
+    }
+    barrier();
+}
+
 ivec4 whtRow(ivec4 row){
     ivec4 pairs=row.xxzz+row.yyww*ivec4(1,-1,1,-1);
     return pairs.xyxy+pairs.zwzw*ivec4(1,1,-1,-1);
@@ -119,11 +191,39 @@ void intraBlock(uint opt,uvec2 cell,uvec2 b,uint lg,uvec4 tile,int dq){
             uint o=org+y*w;
             px[y]=ivec4(iSrc[o],iSrc[o+1u],iSrc[o+2u],iSrc[o+3u]);
         }
-        for(uint mode=lane>>5;mode<INTRA_MODES;mode+=2u){
-            ivec4 d[4];
-            [[unroll]] for(int y=0;y<4;y++)
-                [[unroll]] for(int x=0;x<4;x++)d[y][x]=px[y][x]-intraPixel(mode,pl,q.x+x,q.y+y,m,hasTop,hasLeft,dc);
-            atomicAdd(iCost[(luma?0u:INTRA_MODES)+mode],satd4(d[0],d[1],d[2],d[3]));
+        // Reuse edge samples and horizontal/vertical smooth predictions
+        // across modes. Each half of the group runs straight-line SATD.
+        uint ci=luma?0u:INTRA_MODES;
+        int e=int(pl)*20;
+        ivec4 t=ivec4(iTop[e+q.x],iTop[e+q.x+1],iTop[e+q.x+2],iTop[e+q.x+3]);
+        ivec4 l=ivec4(iLeft[e+q.y],iLeft[e+q.y+1],iLeft[e+q.y+2],iLeft[e+q.y+3]);
+        ivec4 d[4],dv[4],dh[4];
+        if(lane<32u){
+            int corner=iCorner[pl];
+            [[unroll]] for(int y=0;y<4;y++){
+                ivec4 delta=t-corner,dl=abs(delta),dt=ivec4(abs(l[y]-corner)),dc_=abs(delta+l[y]-corner);
+                ivec4 pred=mix(mix(ivec4(corner),t,lessThanEqual(dt,dc_)),ivec4(l[y]),lessThanEqual(dl,min(dt,dc_)));
+                d[y]=px[y]-(hasTop?(hasLeft?pred:t):ivec4(hasLeft?l[y]:128));
+                dv[y]=px[y]-t;dh[y]=px[y]-l[y];
+            }
+            atomicAdd(iCost[ci+M_DC],satd4(px[0]-dc,px[1]-dc,px[2]-dc,px[3]-dc));
+            atomicAdd(iCost[ci+M_PAETH],satd4(d[0],d[1],d[2],d[3]));
+            atomicAdd(iCost[ci+M_V],satd4(dv[0],dv[1],dv[2],dv[3]));
+            atomicAdd(iCost[ci+M_H],satd4(dh[0],dh[1],dh[2],dh[3]));
+        }else{
+            int right=iTop[e+m],bottom=iLeft[e+m],shift=findMSB(m);
+            ivec4 wx=ivec4(smoothWeight(m,q.x),smoothWeight(m,q.x+1),smoothWeight(m,q.x+2),smoothWeight(m,q.x+3));
+            ivec4 dx=ivec4(m-1-q.x)-ivec4(0,1,2,3);
+            [[unroll]] for(int y=0;y<4;y++){
+                ivec4 v=bottom+(((t-bottom)*(m-1-q.y-y)+(m>>1))>>shift);
+                v+=((t-v)*smoothWeight(m,q.y+y)+32)>>6;
+                ivec4 h=right+(((l[y]-right)*dx+(m>>1))>>shift);
+                h+=((l[y]-h)*wx+32)>>6;
+                dv[y]=px[y]-v;dh[y]=px[y]-h;d[y]=px[y]-((v+h+1)>>1);
+            }
+            atomicAdd(iCost[ci+M_SMOOTH],satd4(d[0],d[1],d[2],d[3]));
+            atomicAdd(iCost[ci+M_SMOOTH_V],satd4(dv[0],dv[1],dv[2],dv[3]));
+            atomicAdd(iCost[ci+M_SMOOTH_H],satd4(dh[0],dh[1],dh[2],dh[3]));
         }
     }
     barrier();
@@ -158,44 +258,48 @@ void intraBlock(uint opt,uvec2 cell,uvec2 b,uint lg,uvec4 tile,int dq){
     }
     barrier();
     // Lanes 0..n-1 transform luma lines, the next n chroma lines.
-    bool active_=lane<uint(2*n);
     uint pl=lane<uint(n)?0u:lane<uint(n+n/2)?1u:2u;
     uint sh=pl==0u?0u:1u,line=pl==0u?lane:pl==1u?lane-uint(n):lane-uint(n+n/2);
     int m=n>>sh;
     uint tl=lg-sh,w=planeWidth(pl),org=planeOffset(pl)+(b.y>>sh)*w+(b.x>>sh);
-    if(active_){
-        int s=int(tl)-1;
-        FORWARD16(tl,iWork[org+k*w+line],iWork[org+k*w+line]=(dctLine[k]+((1<<s)>>1))>>s;)
+    // CfL needs the final luma reconstruction before either UV transform.
+    for(uint pass=0u;pass<(USE_CFL?2u:1u);pass++){
+        if(pass==1u)chooseCfl(lane,cell,b,n,hasTop,hasLeft,dq);
+        bool active_=lane<uint(2*n) && (!USE_CFL || min(pl,1u)==pass);
+        if(active_){
+            int s=int(tl)-1;
+            FORWARD16(tl,iWork[org+k*w+line],iWork[org+k*w+line]=(dctLine[k]+((1<<s)>>1))>>s;)
+        }
+        barrier();
+        if(active_){
+            uint bits=0u,last=0u;
+            FORWARD16(tl,iWork[org+line*w+k],
+                int l=quantize(dctLine[k],dq,roundingZone(int(k),int(line),true));
+                iLev[opt*384u+org+line*w+k]=l;
+                if(l!=0){last=max(last,uint(scanIndex(int(k),int(line),m))+1u);bits+=levelBits(l);}
+            )
+            if(last!=0u)atomicMax(iEob[pl],last);
+            if(!FAST || INTRA_P)atomicAdd(iBits,bits);
+        }
+        barrier();
+        ivec2 shift=DCT_SHIFT[tl-2u];
+        if(active_){
+            INVERSE16(tl,dequantize(iLev[opt*384u+org+line*w+k],dq,tl),
+                iWork[org+line*w+k]=clamp((dctLine[k]+((1<<shift.x)>>1))>>shift.x,-32768,32767);)
+        }
+        barrier();
+        if(active_){
+            uint dist=0u;
+            INVERSE16(tl,iWork[org+k*w+line],
+                uint pos=org+k*w+line;
+                int v=clamp(iPred[pos]+((dctLine[k]+((1<<shift.y)>>1))>>shift.y),0,255);
+                int d=v-iSrc[pos];
+                iRec[pos]=v;dist+=uint(d*d);
+            )
+            if(!FAST || INTRA_P)atomicAdd(iDist,dist);
+        }
+        barrier();
     }
-    barrier();
-    if(active_){
-        uint bits=0u,last=0u;
-        FORWARD16(tl,iWork[org+line*w+k],
-            int l=quantize(dctLine[k],dq,roundingZone(int(k),int(line),true));
-            iLev[opt*384u+org+line*w+k]=l;
-            if(l!=0){last=max(last,uint(scanIndex(int(k),int(line),m))+1u);bits+=levelBits(l);}
-        )
-        if(last!=0u)atomicMax(iEob[pl],last);
-        if(!FAST || INTRA_P)atomicAdd(iBits,bits);
-    }
-    barrier();
-    ivec2 shift=DCT_SHIFT[tl-2u];
-    if(active_){
-        INVERSE16(tl,dequantize(iLev[opt*384u+org+line*w+k],dq,tl),
-            iWork[org+line*w+k]=clamp((dctLine[k]+((1<<shift.x)>>1))>>shift.x,-32768,32767);)
-    }
-    barrier();
-    if(active_){
-        uint dist=0u;
-        INVERSE16(tl,iWork[org+k*w+line],
-            uint pos=org+k*w+line;
-            int v=clamp(iPred[pos]+((dctLine[k]+((1<<shift.y)>>1))>>shift.y),0,255);
-            int d=v-iSrc[pos];
-            iRec[pos]=v;dist+=uint(d*d);
-        )
-        if(!FAST || INTRA_P)atomicAdd(iDist,dist);
-    }
-    barrier();
     if(lane==0u){
         uint e=opt*12u+((b.y>>3)*2u+(b.x>>3))*3u;
         uint bits=iBits+8u*(opt==1u?6u:7u);

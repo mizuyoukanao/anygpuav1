@@ -4,7 +4,7 @@
 
 | 由来 | 使い方 | ライセンス |
 |---|---|---|
-| dav2d（VideoLAN） | `tools/solo_av2_tables.py` が既定 CDF（AV2-2 で 2 参照選択用の `single_ref` 3 文脈を追加）、量子化表、補間フィルタ、スムーズ予測の重み、デブロック閾値、CDEF の方向、DCT の係数とシフトを抽出し、`tools/solo_av2_tables.json` と `tools/solo_av2_butterflies.glsl` に保存する。ビットストリームの構文、文脈の導出、インループフィルタの式も dav2d の復号処理に従ってシェーダへ書き直した | BSD 2-Clause |
+| dav2d（VideoLAN） | `tools/solo_av2_tables.py` が既定 CDF（AV2-2 で 2 参照選択用の `single_ref` 3 文脈を追加）、量子化表、補間フィルタ、スムーズ予測の重み、デブロック閾値、CDEF の方向、DCT の係数とシフト、IDTX の倍率、明示型 CfL の CDF、複合予測と CCSO の CDF（`comp`、`comp_mode_joint`、`comp_mode`、`ccso`）、参照距離の逆数表 `div_mult`、CCSO の補正値表 `dav2d_ccso_offset` の先頭行を抽出し、`tools/solo_av2_tables.json` と `tools/solo_av2_butterflies.glsl` に保存する。ビットストリームの構文、文脈の導出、インループフィルタの式も dav2d の復号処理に従ってシェーダへ書き直した | BSD 2-Clause |
 | SVT-AV2（Alliance for Open Media） | 仕様解釈を確かめるための参考実装。コードも表も取り込んでいない | BSD 3-Clause Clear + AOM Patent License 1.0 |
 
 `ironav2` のコード、IR、表は使っていない。単体エンコーダーの検証では外部の dav2d.exe を呼び出す。別途、AV2再生用の FFmpeg・FFprobe・FFplay には MinGW64 でビルドした dav2d を静的リンクし、プレーヤーフォルダーに dav2d-COPYING.txt を添付する。

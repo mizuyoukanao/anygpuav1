@@ -4,23 +4,25 @@ shared uint dcdf[STAGE==S_RANGE?CDF_WORDS:1u];
 // Stage a prefix cooperatively. Large tiles continue directly in the input.
 const uint PREFIX_WORDS=1536u;
 shared uint prefix[STAGE==S_RANGE?PREFIX_WORDS:1u];
-uint cursor,limit,window,available,range_,code,error_,prefixBase;
-uint inputWord(uint at){
-    uint i=at-prefixBase;
-    return i<PREFIX_WORDS?prefix[i]:src[IN_PICTURE+at];
+uint cursor,limit,range_,code,error_,prefixBase;
+// Move byte swapping and the partial final word out of the serial MSAC loop.
+// cursor counts bits from the aligned word containing the start of the tile.
+uint bigEndianWord(uint at){
+    if(at*4u>=limit)return 0u;
+    uint v=src[IN_PICTURE+at];
+    uint n=min(limit-at*4u,4u);
+    v=(v>>24)|((v>>8)&0xff00u)|((v<<8)&0xff0000u)|(v<<24);
+    return v & (0xffffffffu<<((4u-n)*8u));
 }
+uint window,available;
 uint take(uint n){
+    // Consume half-words from pre-swapped input. At most 16 requested
+    // bits, so the live suffix and one refill always fit in one register.
     if(available<n){
-        // Refill two bytes with one aligned read except at a word boundary.
-        uint at=cursor>>2,v=0u;
-        if(cursor<limit){
-            v=inputWord(at)>>(8u*(cursor&3u));
-            if(cursor+1u==limit)v&=255u;
-            else if((cursor&3u)==3u)v|=inputWord(at+1u)<<8;
-        }
-        window=(window<<16)|((v&255u)<<8)|((v>>8)&255u);
-        cursor+=2u;
-        available+=16u;
+        uint i=cursor>>5;
+        uint w=i<PREFIX_WORDS?prefix[i]:bigEndianWord(prefixBase+i);
+        window=(window<<16)|((w>>(16u-(cursor&16u)))&65535u);
+        available+=16u;cursor+=16u;
     }
     available-=n;
     return (window>>available)&((1u<<n)-1u);
@@ -32,13 +34,14 @@ uint bypass(uint n){
         code-=bit*range_;
         return bit;
     }
-    uint out_=0u;
-    for(uint i=0u;i<n;i++){
-        code=code*2u+take(1u);
-        uint bit=uint(code>=range_);
-        code-=bit*range_;out_=out_*2u+bit;
+    // Concatenated bypass symbols divide one enlarged interval into
+    // equal subintervals. Keep the numerator within 32 bits.
+    uint result=0u;
+    while(n>0u){
+        uint len=min(n,16u),v=(code<<len)|take(len),q=v/range_;
+        code=v-q*range_;result=(result<<len)|q;n-=len;
     }
-    return out_;
+    return result;
 }
 const uint floors_[8]=uint[](0u,8u,0xb6u,0xc84u,0xda74u,0xeb863u,0xeca753u,0xeca8642u);
 uint symbol(uint at,uint n){
@@ -170,7 +173,17 @@ uint readSize(uvec2 c,uvec4 t){
     requireBit(splitAt(c,0u,0u,t),0u);
     return 0u;
 }
+void readCcso(uvec2 c,uvec4 t){
+    if(!USE_CCSO || ((c.x|c.y)&7u)!=0u)return;
+    uint sb=(c.y>>3)*SBW+(c.x>>3),mask=a[C_CCSO_MASK],flags=0u;
+    for(uint k=0u;k<2u;k++)if((mask&(1u<<k))!=0u){
+        uint ctx=c.x==t.x?0u:(a[CCSO_MAP+sb-1u]>>k)&1u;
+        flags|=flag(C_CCSO+4u*(k+1u)+2u*ctx)<<k;
+    }
+    a[CCSO_MAP+sb]=flags;
+}
 uint readIntra(uvec2 c,uint size,uvec4 t){
+    readCcso(c,t);
     uint n=1u<<size;
     uint l=c.x>t.x?blkY(blockAt(c+uvec2(-1,n-1u))):0u;
     uint u=c.y>t.y?blkY(blockAt(c+uvec2(n-1u,-1))):0u;
@@ -184,6 +197,14 @@ uint readIntra(uvec2 c,uint size,uvec4 t){
     if(idx>=5u){
         mode=idx==directionIndex(false,l,u,n>1u)?M_V:M_H;
         requireBit(directionIndex(mode==M_H,l,u,n>1u),idx);
+    }
+    if(USE_CFL && flag(C_CFL+2u*cflContext(c,t))!=0u){
+        requireBit(flag(C_CFL_TYPE),0u);
+        uint signs=symbol(C_CFL_SIGN,7u)+1u,su=signs/3u,sv=signs%3u;
+        int au=su==0u?0:int(symbol(C_CFL_ALPHA+8u*(3u*(su-1u)+sv),7u)+1u);
+        int av=sv==0u?0:int(symbol(C_CFL_ALPHA+8u*(3u*(sv-1u)+su),7u)+1u);
+        if(size>1u)error_|=4u;
+        return size|(mode<<4)|(M_CFL<<8)|cflPack(su==1u?-au:au,sv==1u?-av:av);
     }
     uint uv=symbol(C_INTRA_UV_MODE+(mode>=M_V?8u:0u),7u);
     if(mode>=M_V)uv=uv==0u?mode:uv-1u;
@@ -210,25 +231,29 @@ ivec2 readDiff(){
     }
     ivec2 v=ivec2(pair,shell-pair);
     if(pair*2u!=shell && flag(C_COL_INDEX+2u*min(k,3u))!=0u)v=v.yx;
+    return v;
+}
+ivec2 readSigns(ivec2 v){
     if(v.y!=0 && bypass(1u)!=0u)v.y=-v.y;
     if(v.x!=0 && bypass(1u)!=0u)v.x=-v.x;
     return v;
 }
 // DRL zero usually resolves at the first spatial neighbour. That candidate
 // cannot be displaced by later duplicate elimination or vector mixing.
-ivec2 readCandidate(uvec2 c,uint n,uvec4 t,uint drl){
+ivec2 readCandidate(uvec2 c,uint n,uvec4 t,uint drl,uint ref){
     if(drl==0u){
         uvec2 l=uvec2(c.x-1u,c.y+n-1u),u=uvec2(c.x+n-1u,c.y-1u);
-        bool left=c.x>t.x && (blockAt(l)&(BLK_INTER|BLK_GOLD))==BLK_INTER;
-        if(left || (c.y>t.y && (blockAt(u)&(BLK_INTER|BLK_GOLD))==BLK_INTER)){
+        bool left=c.x>t.x && (blockAt(l)&REF_MASK)==ref;
+        if(left || (c.y>t.y && (blockAt(u)&REF_MASK)==ref && (c.x==t.x || (blockAt(l)&BLK_COMP)==0u))){
             ivec2 lo=-(ivec2(c)*2+int(n)*2+4)*32,hi=((ivec2(CW,CH)-ivec2(c))*2+4)*32;
             return clamp(unpackMv(motionAt(left?l:u)),lo,hi);
         }
     }
-    candCount=0u;candSteps=0u;buildCandidates(c,n,t);
+    buildCandidates(c,n,t,ref&BLK_GOLD);
     return cand[drl];
 }
-uint readMode(uvec2 c,uint size,uvec4 t,out uint mv,out uint pred){
+uint readMode(uvec2 c,uint size,uvec4 t,out uint mv,out uint mv2,out uint pred){
+    mv2=0u;
     pred=0u;
     uint n=1u<<size;
     mv=0u;
@@ -238,24 +263,45 @@ uint readMode(uvec2 c,uint size,uvec4 t,out uint mv,out uint pred){
     if(flag(C_INTRA+2u*(intra==2u?3u:intra))==0u)return readIntra(c,size,t);
     uint skip=uint((nb.x&BLK_SKIP)!=0u)+uint((nb.y&BLK_SKIP)!=0u);
     uint b=size|BLK_INTER|(flag(C_SKIP_TXFM+2u*skip)*BLK_SKIP);
+    readCcso(c,t);
     if(twoRefs()){
-        uint vote=uint(clamp(1+refVote(nb.x)+refVote(nb.y),0,2));
-        if(flag(C_SINGLE_REF+2u*vote)==0u)b|=BLK_GOLD;
+        if((p.fps&65536u)!=0u && flag(C_COMP+2u*compoundContext(nb,c==t.xy))!=0u)b|=BLK_COMP;
+        else{
+            uint vote=uint(clamp(1+refVote(nb.x)+refVote(nb.y),0,2));
+            if(flag(C_SINGLE_REF+2u*vote)==0u)b|=BLK_GOLD;
+        }
     }
-    uint ref=b&(BLK_INTER|BLK_GOLD),top=0u,left=0u;
+    uint ref=b&REF_MASK,top=0u,left=0u;
     if(c.y>t.y)top=matchMode(c-uvec2(0,1),ref)|matchMode(uvec2(c.x+n-1u,c.y-1u),ref);
     if(c.x>t.x)left=matchMode(c-uvec2(1,0),ref)|matchMode(uvec2(c.x-1u,c.y+n-1u),ref);
-    uint ctx=(top&1u)+(left&1u)+((top|left)&2u),mode=symbol3(C_INTER_MODE+4u*ctx);
+    uint ctx=(top&1u)+(left&1u)+((top|left)&2u);
+    if(size==3u && (b&BLK_SKIP)==0u)error_|=8u;
+    if((b&BLK_COMP)!=0u){
+        requireBit(flag(C_COMP_MODE_JOINT+2u),0u);
+        uint m=symbol(C_COMP_MODE+8u*ctx,4u);
+        if(m==2u)error_|=8u;
+        pred=m==4u?3u:m==1u?2u:0u;
+        if(!CACHE_TILE)a[PRED+cellIndex(c)]=pred;
+        if(m==3u)return b;
+        requireBit(flag(C_DRL_IDX+2u*ctx),0u);
+        if(m!=4u)requireBit(flag(C_DRL_IDX+2u*ctx),0u);
+        buildCandidates(c,n,t,BLK_COMP);
+        ivec2 d0=ivec2(0),d1=ivec2(0);
+        if(m==4u)d0=readDiff();
+        if(m!=0u)d1=readDiff();
+        mv=packMv((m==4u?pairLast:firstLast)+2*readSigns(d0));
+        mv2=packMv((m==4u?pairGold:firstGold)+2*readSigns(d1));
+        return b;
+    }
+    uint mode=symbol3(C_INTER_MODE+4u*ctx);
     pred=mode;
     if(!CACHE_TILE)a[PRED+cellIndex(c)]=mode;
     if(mode!=P_GLOBAL){
-        if((b&BLK_GOLD)!=0u)error_|=8u;
         uint drl=0u;
         while(drl<MAX_DRL && flag(C_DRL_IDX+2u*(drl*5u+ctx))!=0u)drl++;
-        ivec2 v=readCandidate(c,n,t,drl);
-        if(mode==P_NEW)v+=2*readDiff();
+        ivec2 v=readCandidate(c,n,t,drl,ref);
+        if(mode==P_NEW)v+=2*readSigns(readDiff());
         mv=packMv(v);
     }
-    if(size==3u && (b&BLK_SKIP)==0u)error_|=8u;
     return b;
 }

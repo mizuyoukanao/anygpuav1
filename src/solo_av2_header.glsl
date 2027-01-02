@@ -56,7 +56,7 @@ void sequenceHeader(){
     bit(0u);                                      // separate chroma partitions
     bit(0u);bit(0u);                              // extended partitions, aspect 8
     bit(0u);bit(0u);                              // segmentation
-    bit(0u);bit(0u);bit(0u);bit(0u);bits(2u,0u);bit(0u);bit(0u); // intra tools
+    bit(0u);bit(0u);bit(0u);bit(uint(USE_CFL));bits(2u,0u);bit(0u);bit(0u); // uniform CfL
     bits(4u,0u);                                  // motion modes
     bit(0u);bit(0u);                              // masked compound, temporal motion
     bits(4u,ORDER_BITS-1u);
@@ -79,7 +79,8 @@ void sequenceHeader(){
     bits(5u,23u);bit(0u);bits(5u,23u);bit(0u);bits(5u,23u);bit(0u);
     bit(0u);                                      // filters cross tiles
     bit(USE_CDEF?1u:0u);
-    bit(0u);bit(0u);bit(0u);                      // gdf, restoration, ccso
+    bit(0u);bit(0u);bit(uint(USE_CCSO));           // gdf, restoration, ccso
+    if(USE_CCSO)bit(1u);                          // 64x64 units
     bit(0u);bit(1u);                              // CDEF skips blocks without residual
     bits(2u,0u);                                  // deblock parameter bits
     bit(0u);bit(0u);bit(0u);                      // tiling, film grain, extension
@@ -123,8 +124,27 @@ void frameHeader(){
         bit(1u);bits(2u,a[CTRL+C_CDEF_DAMP]-3u);bits(3u,0u);
         for(uint i=0u;i<2u;i++){bit(0u);bits(6u,a[CTRL+(i==0u?C_CDEF_Y:C_CDEF_UV)]);}
     }
+    if(USE_CCSO){
+        uint mask=a[C_CCSO_MASK];
+        bit(uint(mask!=0u));
+        if(mask!=0u){
+            bit(0u);                              // chroma planes only
+            for(uint uv=0u;uv<2u;uv++){
+                uint enabled=(mask>>uv)&1u;
+                bit(enabled);
+                if(enabled==0u)continue;
+                if(isInter())bits(2u,0u);         // new LUT and new unit map
+                bit(1u);bits(2u,0u);bits(3u,3u); // BO only, scale 0, 8 bands
+                for(uint k=0u;k<8u;k++){
+                    uint v=(a[C_LUT+uv]>>(k*4u))&7u;
+                    bits(v,(1u<<v)-1u);
+                    if(v!=7u)bit(0u);
+                }
+            }
+        }
+    }
     bit(0u);                                      // largest transform
-    if(isInter()){bit(0u);bit(0u);}             // no compound, no skip mode
+    if(isInter()){bit(uint(COMPOUND && twoRefs()));bit(0u);} // switchable references, no skip mode
     bits(2u,2u);                                  // DCT or identity
     if(TILES>1u)bit(0u);                          // all tiles present
     byteAlign();

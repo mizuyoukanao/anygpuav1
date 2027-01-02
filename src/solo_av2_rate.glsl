@@ -89,6 +89,7 @@ void beginFrame(){
     if(gl_GlobalInvocationID.x!=0u)return;
     a[CTRL+C_SAD]=0u;a[CTRL+C_FLAT]=0u;a[CTRL+C_TEXTURE]=0u;
     a[CTRL+C_INTER]=p.inter;
+    if(USE_CCSO){a[C_CCSO_MASK]=0u;a[C_LUT]=0u;a[C_LUT+1u]=0u;}
     if(p.inter==0u)a[CTRL+C_KEY_AT]=p.frame;
     if(p.kbps!=0u && p.frame==0u){
         // Typical content, replaced by measurements as soon as they exist.

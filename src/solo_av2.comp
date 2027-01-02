@@ -30,7 +30,7 @@ layout(push_constant) uniform Push{
 
 const uint S_BEGIN=0,S_INGEST=1,S_PYRAMID=2,S_COARSE=3,S_MIDDLE=4,S_INTEGER=5,S_PARTITION=6,S_SUBPEL=7,
     S_INTER=8,S_SKIPMERGE=9,S_INTRA=10,S_DEBLOCK=11,S_CDEF=12,S_MVPRED=13,S_MODES=14,S_COEFS=15,
-    S_RANGE=16,S_HEADER=17,S_PACK=18,S_RATE=19,S_COMPACT=20;
+    S_RANGE=16,S_HEADER=17,S_PACK=18,S_RATE=19,S_COMPACT=20,S_CC_STATS=21,S_CC_FIT=22,S_CC_APPLY=23;
 
 const bool FAST=(TOOLS&64u)!=0u;
 const bool INTRA_P=(TOOLS&8u)!=0u,GOLDEN=(TOOLS&16u)!=0u,RDOQ=(TOOLS&32u)!=0u;
@@ -44,6 +44,7 @@ const bool USE_DEBLOCK=(TOOLS&1u)!=0u,USE_CDEF=(TOOLS&2u)!=0u;
 #include "solo_av2_inter.glsl"
 #include "solo_av2_intra.glsl"
 #include "solo_av2_filters.glsl"
+#include "solo_av2_ccso.glsl"
 #include "solo_av2_syntax.glsl"
 #include "solo_av2_mvpred.glsl"
 #include "solo_av2_range.glsl"
@@ -64,6 +65,9 @@ void main(){
     else if(STAGE==S_INTRA)codeIntra();
     else if(STAGE==S_DEBLOCK)deblock();
     else if(STAGE==S_CDEF)cdef();
+    else if(STAGE==S_CC_APPLY)ccsoApply();
+    else if(STAGE==S_CC_STATS)ccsoStats();
+    else if(STAGE==S_CC_FIT)ccsoFit();
     else if(STAGE==S_MVPRED)predictMotion();
     else if(STAGE==S_MODES)codeModes();
     else if(STAGE==S_COEFS)codeCoefficients();

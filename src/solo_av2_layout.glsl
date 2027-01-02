@@ -37,7 +37,10 @@ const uint DIFF=PRED+CELLS;                     // coded motion difference
 const uint ME=DIFF+CELLS;                       // search results
 const uint LEVELS=ME+CELLS*3u;                  // two 16-bit levels per word
 const uint COUNTS=LEVELS+4u*FRAME_WORDS/2u;     // token counts per cell id
-const uint MODE_CAP=48u, Y_CAP=264u, C_CAP=72u;
+// After subpel, ME is scratch again. The second MV must survive through
+// motion prediction and the unit flags through the filter and mode passes.
+const uint MV2=ME, DIFF2=ME+CELLS, CCSO_MAP=ME+2u*CELLS;
+const uint MODE_CAP=72u, Y_CAP=264u, C_CAP=72u;
 const uint T_MODES=COUNTS+4u*CELLS;
 const uint T_Y=T_MODES+MODE_CAP*CELLS;
 const uint T_U=T_Y+Y_CAP*CELLS;
@@ -54,7 +57,18 @@ const uint MAX_DRL=3u;                          // motion candidate index bits
 // Transport: statistics, then the temporal unit.
 const uint H_BYTES=0u, H_QP=1u, H_KEY=2u, H_STREAM=64u;
 
-const uint BLK_SKIP=4u, BLK_INTER=8u, BLK_GOLD=4096u;
+const uint BLK_SKIP=4u, BLK_INTER=8u, BLK_GOLD=4096u, BLK_COMP=8192u;
+const uint REF_MASK=BLK_INTER|BLK_GOLD|BLK_COMP;
+const bool SEARCH_GOLD=(TOOLS&2064u)==2064u, COMPOUND=(TOOLS&4112u)==4112u;
+const bool USE_CCSO=(TOOLS&8192u)!=0u;
+const uint C_CCSO_MASK=39u,C_LUT=40u; // mask, then two packed 8-band tables
+uint anchorAge(){return ((p.frame-a[C_KEY_AT]-1u)&15u)+1u;}
+ivec2 projectAnchor(ivec2 v){
+    ivec2 scaled=v*DIV_MULT[anchorAge()];
+    return (scaled+8192+min(sign(scaled),ivec2(0)))>>14;
+}
+const bool USE_CFL=(TOOLS&256u)!=0u, TRY_IDTX=(TOOLS&512u)!=0u;
+const uint EOB_IDTX=1u<<29; // unused between the V length and the DC sign class
 uint blkSize(uint b){return b&3u;}              // log2(size/8)
 uint blkY(uint b){return (b>>4)&15u;}
 uint blkUV(uint b){return (b>>8)&15u;}
@@ -106,7 +120,7 @@ uint cachedIndex(uvec2 c){return (c.y%9u)*CACHE_W+c.x%CACHE_W;}
 void rememberBlock(uvec2 c,uint b,uint mv,uint eob,uint mode){
     if(CACHE_TILE){
         uint info=(uint((eob&0xff800u)!=0u)<<16)|(uint((eob&0x1ff00000u)!=0u)<<17)|(eob&0xc0000000u);
-        tileMeta[cachedIndex(c)]=uvec2(b|(mode<<13)|info,mv);
+        tileMeta[cachedIndex(c)]=uvec2(b|(mode<<14)|info,mv);
     }
 }
 #else
@@ -114,7 +128,7 @@ const bool CACHE_TILE=false;
 #endif
 uint blockAt(uvec2 c){
 #ifdef AV2_DECODER
-    if(CACHE_TILE)return tileMeta[cachedIndex(c)].x&8191u;
+    if(CACHE_TILE)return tileMeta[cachedIndex(c)].x&16383u;
 #endif
     return a[BLK+cellIndex(c)];
 }
