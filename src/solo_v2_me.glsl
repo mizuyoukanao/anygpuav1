@@ -1,5 +1,6 @@
 // SAD sums are frame-local. RC history and collocated vectors remain in VRAM.
 void beginFrame(){
+    if(phase13()){a[FIELD_SAD]=0;a[FIELD_MAD]=0;}
     for(uint j=0;j<24;j++)if(j!=5 && j!=6 && j!=7)a[CTRL+j]=0;
     if(routed())for(uint j=SPLIT_INDIRECT;j<=WIDE_INDIRECT;j+=3){
         a[j]=0;a[j+1]=j==CHILD_INDIRECT?4:1;a[j+2]=1;
@@ -211,7 +212,44 @@ void coarse(uint id,uint lane){
     ivec2 seed=k<49?(ivec2(k%7,k/7)-3)*4:temporal;
     cand=clamp(seed+ivec2(lane%7,lane/7)-3,ivec2(-12),ivec2(12));
     k=reduceCost(lane,lane<49?coarseCost(cand):999999);
+    // Use the winning quarter-resolution SAD without its vector cost.
+    // The patch is dead after reduceCost's last barrier.
+    if(phase13() && !lowLatency() && qualityMode()){
+        if(lane<8){
+            int sum=0;
+            [[unroll]] for(uint j=0;j<64;j+=8)sum+=patchSrc[lane+j];
+            patchRef[lane]=sum;
+        }
+        barrier();
+        int mean=32;
+        [[unroll]] for(uint j=0;j<8;j++)mean+=patchRef[j];
+        if(lane<8){
+            int mad=0;
+            [[unroll]] for(uint j=0;j<64;j+=8)mad+=abs(patchSrc[lane+j]-mean/64);
+            patchRef[8+lane]=mad;
+        }
+        barrier();
+        if(lane==0){
+            uint mad=0;
+            [[unroll]] for(uint j=8;j<16;j++)mad+=uint(patchRef[j]);
+            ivec2 v=abs(clamp(seed+ivec2(k%7,k/7)-3,ivec2(-12),ivec2(12)));
+            atomicAdd(a[FIELD_MAD],mad);
+            atomicAdd(a[FIELD_SAD],(bestCost>>6)-2*uint(v.x+v.y));
+        }
+    }
     if(lane==0)a[COARSE+id]=packMV(clamp(seed+ivec2(k%7,k/7)-3,ivec2(-12),ivec2(12))*16);
+}
+// Quarter-resolution ME operates on eight-bit samples in both paths.
+// On the byte path, moderate low-contrast motion benefits from dense ME.
+// The costlier native path retains the wider low-activity exclusion.
+bool noisyField(){
+#ifdef SOLO_EXT_FMT
+    const uint flatLimit=4;
+#else
+    const uint flatLimit=2;
+#endif
+    uint mad=a[FIELD_MAD];
+    return mad<flatLimit*64*(p.w/32)*((p.height+31)/32) && 4*a[FIELD_SAD]>mad;
 }
 ivec2 coarseAt(ivec2 b){
     b=clamp(b,ivec2(0),ivec2(p.w/32,(p.height+31)/32)-1);
@@ -484,8 +522,10 @@ void refine(uint id,uint lane){
         }
         return;
     }
-    // Phase 11 searches every other block. The motion field passes fill the rest.
-    if(phase11() && n==16 && ((b.x^b.y)&2)!=0 && (featureFlags&64)==0)cheap=true;
+    // Dense refinement overfits noise in flat patches. Keep the original
+    // checkerboard for that case and for the low-latency path.
+    if(phase11() && n==16 && ((b.x^b.y)&2)!=0 && (featureFlags&64)==0 &&
+       (!phase13() || lowLatency() || noisyField()))cheap=true;
     if(cheap && !teacher()){
         if(lane==0){
             ivec2 v0=(phase9() && fits(xy,n,seeds[k]))?seeds[k]:((seeds[k]+4)>>3)*8;

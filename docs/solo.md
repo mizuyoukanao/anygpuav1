@@ -1,5 +1,24 @@
 # Solo 実験版 — Vulkan Compute だけで AV1 を生成
 
+## Phase 13（AV1、明示指定）
+
+`SOLO_FLAGS_PHASE13` は **`105561472860071`**（Phase 11 + bit 45 COOP4 + bit 46）。
+CLI は `$env:SOLO_FLAGS='105561472860071'`、C API は `solo_preset_flags("phase13")`、
+FFmpeg は `-preset phase13` で選択する。既定の `quality` および `phase11` は引き続き `8356593575`。
+対応する CLI またはコアと、同じ版の SPIR-V・テーブルを組み合わせる。
+
+- 高さ 720 超では 16×16 の整数・小数探索の対象を増やす。レート指定時は 1/4 縮小画像の動き補償誤差と
+  空間偏差から平坦で予測しにくいフレームを識別し、その場合は従来の市松探索を維持する。
+  8-bit 4:2:0 は平均偏差 2 未満が対象。拡張形式は 4 未満を対象とし、該当時は補間を REGULAR に絞る。
+  固定 Q ではこの判定を省く。720 以下の探索量とフィルター選択は Phase 11 と同じ。
+- 拡張形式では高さ 720 超の輝度イントラに 4×4 WHT、4～16 角の色差イントラに DC、SMOOTH、Paeth、
+  SMOOTH_V、SMOOTH_H を使う。4:2:2 の長方形と 32 角の色差は DC を維持する。
+  10-bit の輝度は量子化幅で正規化した AC 係数のレート重みを調整する。先読み・並べ替えは追加しない。
+- 1080p の開発 7 本では Phase 11 比の平均 BD-rate が VMAF −0.76%、PSNR-Y −1.07%、SSIM −1.01%。
+  grain は全 4 点で同一出力。10-bit 4:2:0 は同じ原画で 8-bit 以上の PSNR-Y が 12 点中 10 点、
+  VMAF は 3 点、SSIM は 1 点。8-bit の両 GPU の速度目標も未達のため、既定の変更は見送った。
+- 未見 2 本の平均 BD-rate は VMAF −2.88%、PSNR-Y −6.79%、SSIM −6.22%。再測定には `tools/solo_phase13.py` を使う。
+
 ## Phase 12 の入力形式
 
 `SOLO_BIT_DEPTH` は 8 / 10、`SOLO_CHROMA` は 420 / 422 / 444。省略時は従来どおり 8-bit 4:2:0。色は BT.709 limited SDR。10-bit 入力でも HDR メタデータの生成やトーンマッピングは行わない。
@@ -23,11 +42,11 @@ Remove-Item Env:SOLO_BIT_DEPTH, Env:SOLO_CHROMA, Env:SOLO_FLAGS, Env:SOLO_KBPS
 - 幅は 64～1920 の 64 の倍数。v0.16.0 の v2 プリセットは 8-bit 4:2:0 を含む全形式で高さ 8～1088 の偶数に対応する（例 `1600×900`）。8 の倍数以外では末尾の行を複製して符号化し、表示高を保持して CDEF を無効にする。v1 の高さは 8 の倍数。
 - 8-bit 4:2:0 は従来の SPIR-V とテーブルを使用。ほかの形式には `solo_v2_ext.spv` と `av1_tables_v2_ext.bin` が必要。Vulkan 1.1 の単一ストレージバッファに作業用 328 MiB を確保し、さらに入力・転送用メモリを使う。フィルター付き単一参照の v2 設定を使い、既定は Phase 11。旧経路専用の手動フラグには対応しない。
 - 拡張経路は動き探索の輝度を 8-bit に正規化し、予測・変換・再構成・ループフィルターは出力深度で処理する。輝度のイントラ判定は 7 モードの SAD、色差イントラは DC、CDEF は主方向のみ。4:2:2 は 4×8、8×16、16×32 の色差変換を使う。10-bit 量子化表と矩形スキャンは同梱済みの `tools/solo_tables.json` から生成する。
-- `python tools/solo_phase12.py conformance` で両 GPU の復号一致を検証できる。画質・速度の比較条件と制約は [Phase 12 測定結果](../results/solo-phase12/report.md) を参照。
+- `python tools/solo_phase12.py conformance` で両 GPU の復号一致を検証できる。画質・速度の比較条件と制約は Phase 12 測定結果（ローカルの `results/solo-phase12/report.md`） を参照。
 
 ## Phase 11 の推奨設定（画質・速度両立の主力）
 
-主力フラグは **`SOLO_FLAGS=8356593575`**（Phase 10 の `4061626279` + bit 32）。既定の `SOLO_FLAGS_QUALITY` は変更していない。[測定結果](../results/solo-phase11/report.md)、[実験記録](../results/solo-phase11/experiments.md)
+主力フラグは **`SOLO_FLAGS=8356593575`**（Phase 10 の `4061626279` + bit 32）。既定の `SOLO_FLAGS_QUALITY` は変更していない。測定結果（ローカルの `results/solo-phase11/report.md`）、実験記録（ローカルの `results/solo-phase11/experiments.md`）
 
 ```powershell
 $env:SOLO_FLAGS='8356593575'
@@ -46,7 +65,7 @@ $env:SOLO_KBPS='8000'
 
 ## Phase 10 の設定（前世代）
 
-Phase 10 のフラグは **`SOLO_FLAGS=4061626279`**（Phase 9 の `1914142631` + bit 31）。bit 31 はこの組合せでだけ使える。[測定結果](../results/solo-phase10/report.md)、[実験記録](../results/solo-phase10/experiments.md)
+Phase 10 のフラグは **`SOLO_FLAGS=4061626279`**（Phase 9 の `1914142631` + bit 31）。bit 31 はこの組合せでだけ使える。測定結果（ローカルの `results/solo-phase10/report.md`）、実験記録（ローカルの `results/solo-phase10/experiments.md`）
 
 ```powershell
 $env:SOLO_FLAGS='4061626279'
@@ -63,7 +82,7 @@ $env:SOLO_KBPS='8000'
 
 ## Phase 9 の推奨設定（前世代）
 
-Phase 9 のフラグは **`SOLO_FLAGS=1914142631`**（Phase 8B の `840400807` + bit 30 `1073741824`）。[Phase 9 測定結果](../results/solo-phase9/report.md)
+Phase 9 のフラグは **`SOLO_FLAGS=1914142631`**（Phase 8B の `840400807` + bit 30 `1073741824`）。Phase 9 測定結果（ローカルの `results/solo-phase9/report.md`）
 
 ```powershell
 $env:SOLO_FLAGS='1914142631'
@@ -82,7 +101,7 @@ $env:SOLO_KBPS='8000'
 
 ## Phase 8B の推奨設定（前世代）
 
-新しい主力フラグは **`SOLO_FLAGS=840400807`**（Phase 8A の `303529895` + bit 29 `536870912`）。[Phase 8B 測定結果](../results/solo-phase8b/report.md)
+新しい主力フラグは **`SOLO_FLAGS=840400807`**（Phase 8A の `303529895` + bit 29 `536870912`）。Phase 8B 測定結果（ローカルの `results/solo-phase8b/report.md`）
 
 ```powershell
 $env:SOLO_FLAGS='840400807'
@@ -96,7 +115,7 @@ $env:SOLO_KBPS='8000'
 
 ## Phase 8A の追加設定
 
-既存フラグの出力は Phase 7B と同じ IVF（バイト一致）。高速化は自動で有効になる。[測定結果](../results/solo-phase8a/report.md)
+既存フラグの出力は Phase 7B と同じ IVF（バイト一致）。高速化は自動で有効になる。測定結果（ローカルの `results/solo-phase8a/report.md`）
 
 - **range の並列化**: 対応する単体 GPU（subgroup 16～64 幅、Jev v2、range 1 レーン）では range を取出し・CDF 更新 2 本・算術符号の 4 段に分けて流す。出力は 1 レーン版とバイト一致。内蔵 GPU では遅くなるので既定で無効。`SOLO_RANGE_COOP=0|1` で強制できる。非対応の構成で 1 を指定すると 1 レーン版に戻る。
 - **キュー**: 計算専用キューを優先する。`SOLO_QUEUE=auto|compute|graphics` で指定でき、選択結果は標準エラーに `queue_family=` と出る。
@@ -138,7 +157,7 @@ $env:SOLO_KBPS='8000'
 - 131072 は残差付き32×32を有効にする。98215 に加えると 229287。画面内に収まる領域で輝度32×32、色差16×16を使用する。キーフレームは低分散、P は同じ参照の近い動きで統合コストが低い場合に選ぶ。レート制御と 16384 を併用すると中高周波の閾値も変わる。
 - 262144 は P の内部8×8分割を有効にする。98215 に加えると 360359。32×32領域ごとに最大1個の16×16を間接実行し、4個の8×8の推定コストが低い場合に採用する。両機能を使う設定は 491431。
 - CSV の wide は統合選択数、coded32 は残差付き32×32の数。queued と executed は16×16候補の投入数と探索数、splits は採用数、split8_leaves は端数行を除く8×8の生成数。新しい選択処理はプロファイルの dct に含む。適応 CDF は901ワード。32×32変換は常に64スレッドを使う。
-- [検証結果](../results/solo-phase5/report.md) と [実装の詳細](../results/solo-phase5/design.md)。
+- 検証結果（ローカルの `results/solo-phase5/report.md`） と 実装の詳細（ローカルの `results/solo-phase5/design.md`）。
 
 ## Phase 4 の使い方
 
@@ -259,7 +278,7 @@ python tools/solo_policy.py --device 0 --frames 60
 
 `--batch` は同じ GPU・フラグでクリップごとに独立して符号化する。v0.16.0 では解像度変更後の最下段 8 行で前のクリップの動きベクトルを参照する問題を修正した。`tools/solo_common.py` は画質比較時に生 YUV 参照映像を BT.709 limited と明示し、意図しない RGB 経由の変換を防ぐ。
 
-検証にはローカルの実写 600 枚とメタデータ、libdav1d、libaom-av1、libvmaf 付き FFmpeg、ffprobe、検証レイヤーを使う。素材の準備は [recording.md](recording.md) を参照。各試験は results 直下の新規フォルダーに保存する。上流 A のビルド後、`python tools/compare_solo.py results/solo-xxxxxxxxxx` で実測した出力レートに近づけて比較できる。比較は CPU CLI の起動込み時間。GPU の total_fps は GPU 初期化からファイルのフラッシュまででプロセスの起動・破棄は含まない。厳密な同一条件の速度合格判定には使わない。
+検証にはローカルの実写 600 枚とメタデータ、libdav1d、libaom-av1、libvmaf 付き FFmpeg、ffprobe、検証レイヤーを使う。各試験は results 直下の新規フォルダーに保存する。上流 A のビルド後、`python tools/compare_solo.py results/solo-xxxxxxxxxx` で実測した出力レートに近づけて比較できる。比較は CPU CLI の起動込み時間。GPU の total_fps は GPU 初期化からファイルのフラッシュまででプロセスの起動・破棄は含まない。厳密な同一条件の速度合格判定には使わない。
 
 ## 旧経路の GPU 上の処理
 

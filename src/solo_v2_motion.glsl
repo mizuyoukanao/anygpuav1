@@ -80,7 +80,12 @@ void decide(uint id,uint lane){
     ivec2 v=unpackMV(own.x);
     source[lane]=SOURCE_WORD(SRC+(uint(xy.y)+lane/4)*(p.w/4)+uint(xy.x)/4+lane%4);
     // Residuals this small vanish in the quantizer with either filter.
-    if(!lowLatency() && cost>=step/2 && ((v.x|v.y)&3)!=0){
+#ifdef SOLO_EXT_FMT
+    if(!lowLatency() && (!phase13() || !noisyField()) && cost>=step/2 && ((v.x|v.y)&3)!=0){
+#else
+    bool compareFilters=!lowLatency();
+    if(compareFilters && cost>=step/2 && ((v.x|v.y)&3)!=0){
+#endif
         // SAD of both filters on every other column of the middle rows.
         uint from=own.y==1?GOLDEN:previous();
         ivec2 at=xy+ivec2(0,4)+(v>>2)-3;

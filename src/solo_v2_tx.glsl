@@ -553,7 +553,7 @@ void quantize10(uint idx,uint side,uint lane,bool isInter){
     for(uint j=lane;j<area*3/2;j+=gl_WorkGroupSize.x){
         uint dim=j<area?side:side/2,pos=j&(dim*dim-1);
         int level=tx[j];
-        a[COEFF+idx*96+j]=uint(level);
+        if(ends[j<area?0:1+uint(j>=area+area/4)]!=0)a[COEFF+idx*96+j]=uint(level);
         if(level!=0)tx[j]=clamp(sign(level)*((abs(level)*(pos==0?dc:ac))>>int(dim==32)),-32768,32767);
     }
     barrier();

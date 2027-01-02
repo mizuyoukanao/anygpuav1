@@ -432,7 +432,7 @@ struct SoloEncoder {
         need(!(flags & (1u << 29)) || (flags & (1u << 25)), "Phase 8B requires Jev v2");
         need(!(flags & (1u << 30)) || (flags & (1u << 29)), "Phase 9 requires Phase 8B");
         need(!(flags & (1u << 31)) || (flags & ~SOLO_FLAGS_EXPERIMENT) == SOLO_FLAGS_PHASE10, "Phase 10 requires the exact Phase 9 base");
-        need(!flagsHigh || (mask & ~(uint64_t(SOLO_FLAGS_EXPERIMENT) | SOLO_FLAGS_EXPERIMENT_FILTER_MARGIN | SOLO_FLAGS_EXPERIMENT_DB_STRONG | SOLO_FLAGS_EXPERIMENT_COOP4)) == SOLO_FLAGS_PHASE11, "Phase 11 requires the exact Phase 10 base");
+        need(!flagsHigh || (mask & ~(uint64_t(SOLO_FLAGS_EXPERIMENT) | SOLO_FLAGS_EXPERIMENT_FILTER_MARGIN | SOLO_FLAGS_EXPERIMENT_DB_STRONG | SOLO_FLAGS_EXPERIMENT_COOP4 | SOLO_FLAG_PHASE13)) == SOLO_FLAGS_PHASE11, "Phase 11 requires the exact Phase 10 base");
         need(!(flags & (1u << 27)) || !(flags & 16777216u), "choose one TX set");
         U jev = (flags >> 19) & 15u;
         need(!jev || ((jev == 1 || jev == 2 || jev == 4 || jev == 8) &&
@@ -1087,7 +1087,11 @@ uint64_t solo_preset_flags(const char *name) {
     std::string s;
     for (const char *p = name; *p; p++)
         s.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*p))));
-    if (s == "quality" || s == "11" || s == "phase11" || s == "hq")
+    if (s == "13" || s == "phase13")
+        return SOLO_FLAGS_PHASE13;
+    if (s == "11" || s == "phase11")
+        return SOLO_FLAGS_PHASE11;
+    if (s == "quality" || s == "hq")
         return SOLO_FLAGS_QUALITY;
     if (s == "10" || s == "phase10")
         return SOLO_FLAGS_PHASE10;

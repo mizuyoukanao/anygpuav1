@@ -74,6 +74,7 @@ const uint CONSENSUS=WIDE_JOBS+2048,TRACE_BASE=2300000;
 // Second vectors and transform types occupy the unused tail of the device arena.
 // Phase 10 frame-local values: tile size field width, inherited CDF tile.
 const uint TILE_FIELD=CTRL+50,CDF_TILE=CTRL+51,HEAVY_INDIRECT=CTRL+52,KEY_FLOOR=CTRL+55;
+const uint FIELD_SAD=CTRL+56,FIELD_MAD=CTRL+57;
 const uint MV2=CONSENSUS+8704,PRED2=MV2+CELLS,TX_TYPE=PRED2+CELLS;
 // Compound blocks use MV2, so phase 11 filter flags take the free tail.
 const uint FILTER=compoundEnable!=0?TX_TYPE+CELLS:MV2;
@@ -119,6 +120,7 @@ bool qualityPlus(){return (featureFlags&(1u<<29))!=0;}
 bool phase9(){return (featureFlags&(1u<<30))!=0;}
 bool phase10(){return (featureFlags&(1u<<31))!=0;}
 bool phase11(){return (featureFlags2&1u)!=0;}
+bool phase13(){return (featureFlags2&16384u)!=0;}
 // Small GPUs encode these sizes in real time, so Phase 11 omits its costliest tools.
 bool lowLatency(){return p.height<=720;}
 bool aq(){return perceptual() || (featureFlags&32768)!=0;}

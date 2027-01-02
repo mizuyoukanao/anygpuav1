@@ -245,7 +245,7 @@ struct Solo{
         need(!(flags&(1u<<29)) || (flags&(1u<<25)), "Phase 8B requires Jev v2");
         need(!(flags&(1u<<30)) || (flags&(1u<<29)), "Phase 9 requires Phase 8B");
         need(!(flags&(1u<<31)) || (flags&~226492480u)==4061626279u, "Phase 10 requires the exact Phase 9 base");
-        need(!flagsHigh || ((flagsHigh&~(32u|128u|8192u))==1 && (flags&~226492480u)==4061626279u), "Phase 11 requires the exact Phase 10 base");
+        need(!flagsHigh || ((flagsHigh&~(32u|128u|8192u|16384u))==1 && (flags&~226492480u)==4061626279u), "Phase 11 requires the exact Phase 10 base");
         need(!(flags&(1u<<27)) || !(flags&16777216), "choose one TX set");
         if((flags&16777216) && !(flags>>25)){
             if(const char *arg=std::getenv("SOLO_TX_RATIO"))txRatio=std::stoul(arg);

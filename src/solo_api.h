@@ -17,6 +17,8 @@ extern "C" {
 #define SOLO_FLAGS_EXPERIMENT_FILTER_MARGIN (1ull << 37) /* Phase 11 experiment: filter switch margin step/16 instead of 3*step/32 */
 #define SOLO_FLAGS_EXPERIMENT_DB_STRONG (1ull << 39) /* Phase 11 experiment: deblock level *5/4 */
 #define SOLO_FLAGS_EXPERIMENT_COOP4 (1ull << 45) /* Phase 11 speed experiment: four parallel CDF adapters in the pipelined range stage */
+#define SOLO_FLAG_PHASE13 (1ull << 46)
+#define SOLO_FLAGS_PHASE13 (SOLO_FLAGS_PHASE11 | SOLO_FLAGS_EXPERIMENT_COOP4 | SOLO_FLAG_PHASE13)
 #define SOLO_FLAGS_QUALITY   SOLO_FLAGS_PHASE11
 #define SOLO_FLAGS_PHASE8B    840400807u /* Phase 8B: full 16x16 ME, chroma 3-mode ADST, balanced 60 tiles, Jev v2 */
 #define SOLO_FLAGS_BALANCED   303529895u /* Phase 8A: balanced 60 tiles, Jev v2 (faster on iGPUs / older GPUs) */
